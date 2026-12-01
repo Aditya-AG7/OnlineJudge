@@ -9,3 +9,19 @@ services:
       - ./backend:/app
       - /app/node_modules
     command: npm run dev
+    networks:
+      - default
+      - runner-internal
+
+  runner:
+    build: ./runner
+    environment:
+      - PORT=8080
+    expose:
+      - "8080"
+    networks:
+      - runner-internal
+
+networks:
+  runner-internal:
+    internal: true

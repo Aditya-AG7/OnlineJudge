@@ -1,0 +1,14 @@
+{
+  "name": "runner",
+  "version": "1.0.0",
+  "description": "Standalone execution runner microservice for OnlineJudge",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test tests/**/*.test.js"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "express": "^5.2.1"
+  }
+}
