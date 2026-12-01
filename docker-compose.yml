@@ -17,8 +17,13 @@ services:
     build: ./runner
     environment:
       - PORT=8080
+      - CGROUP_PROFILE=local
     expose:
       - "8080"
+    cap_add:
+      - SYS_ADMIN
+    cgroup: private
+    command: ["sh", "-c", "mount -o remount,rw /sys/fs/cgroup && exec npm start"]
     networks:
       - runner-internal
 
