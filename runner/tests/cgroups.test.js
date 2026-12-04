@@ -10,6 +10,7 @@ const {
   readSelfCgroupRelPath,
   createJobCgroup,
   cleanupJobCgroup,
+  readCgroupTelemetry,
 } = require('../src/cgroups');
 
 async function createMockCgroupDir(dirPath, { controllers = 'cpu memory pids', subtree = '', procs = '' } = {}) {
@@ -147,6 +148,28 @@ test('createJobCgroup fails explicitly when required controller is missing', asy
       }),
       (err) => err instanceof CgroupError && err.code === 'CGROUP_MISSING_CONTROLLERS'
     );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('readCgroupTelemetry parses memory.peak, memory.events, and pids.events accurately', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-cg-telemetry-'));
+  try {
+    await fs.writeFile(path.join(tmpDir, 'memory.peak'), '134217728\n', 'utf8');
+    await fs.writeFile(
+      path.join(tmpDir, 'memory.events'),
+      'low 0\nhigh 0\nmax 12\noom 1\noom_kill 1\noom_group_kill 0\n',
+      'utf8'
+    );
+    await fs.writeFile(path.join(tmpDir, 'pids.events'), 'max 2\n', 'utf8');
+
+    const t = await readCgroupTelemetry(tmpDir);
+    assert.equal(t.memoryPeakBytes, 134217728);
+    assert.equal(t.oomKilled, true);
+    assert.equal(t.pidsLimitHit, true);
+    assert.equal(t.memoryEvents.oom_kill, 1);
+    assert.equal(t.pidsEvents.max, 2);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

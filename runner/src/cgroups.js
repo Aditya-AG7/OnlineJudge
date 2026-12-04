@@ -435,6 +435,73 @@ async function cleanupJobCgroup(jobCgroupDir, options = {}) {
   }
 }
 
+function parseKeyValueMetrics(raw) {
+  const result = {};
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length >= 2) {
+      const val = Number.parseInt(parts[1], 10);
+      if (Number.isFinite(val)) {
+        result[parts[0]] = val;
+      }
+    }
+  }
+  return result;
+}
+
+async function readIntMetric(filePath) {
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    const parsed = Number.parseInt(raw.trim(), 10);
+    return Number.isFinite(parsed) ? parsed : null;
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+async function readCgroupTelemetry(jobCgroupDir) {
+  const telemetry = {
+    memoryPeakBytes: null,
+    memoryEvents: { low: 0, high: 0, max: 0, oom: 0, oom_kill: 0, oom_group_kill: 0 },
+    pidsEvents: { max: 0 },
+    oomKilled: false,
+    pidsLimitHit: false,
+  };
+
+  if (!jobCgroupDir) {
+    return telemetry;
+  }
+
+  telemetry.memoryPeakBytes = await readIntMetric(path.join(jobCgroupDir, 'memory.peak')).catch(() => null);
+
+  try {
+    const memEventsRaw = await fs.readFile(path.join(jobCgroupDir, 'memory.events'), 'utf8');
+    const parsedMem = parseKeyValueMetrics(memEventsRaw);
+    telemetry.memoryEvents = { ...telemetry.memoryEvents, ...parsedMem };
+  } catch {
+    // ignore if unavailable
+  }
+
+  try {
+    const pidsEventsRaw = await fs.readFile(path.join(jobCgroupDir, 'pids.events'), 'utf8');
+    const parsedPids = parseKeyValueMetrics(pidsEventsRaw);
+    telemetry.pidsEvents = { ...telemetry.pidsEvents, ...parsedPids };
+  } catch {
+    // ignore if unavailable
+  }
+
+  telemetry.oomKilled =
+    telemetry.memoryEvents.oom_kill > 0 ||
+    telemetry.memoryEvents.oom_group_kill > 0 ||
+    telemetry.memoryEvents.oom > 0;
+  telemetry.pidsLimitHit = telemetry.pidsEvents.max > 0;
+
+  return telemetry;
+}
+
 module.exports = {
   REQUIRED_CONTROLLERS,
   CgroupError,
@@ -446,4 +513,5 @@ module.exports = {
   createJobCgroup,
   killCgroupProcesses,
   cleanupJobCgroup,
+  readCgroupTelemetry,
 };

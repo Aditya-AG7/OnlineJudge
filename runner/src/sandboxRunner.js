@@ -10,10 +10,12 @@ const {
   createJobCgroup,
   killCgroupProcesses,
   cleanupJobCgroup,
+  readCgroupTelemetry,
 } = require('./cgroups');
 const { resolveSeccompPolicySync } = require('./seccomp');
 
 const DEFAULT_BASE_DIR = process.env.ONLINEJUDGE_BASE_DIR || '/opt/onlinejudge';
+const DEFAULT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024; // 2 MiB
 
 function buildNsjailArgs({
   language,
@@ -151,6 +153,8 @@ async function runWithMonotonicDeadline({
   executable = process.env.NSJAIL_BIN || 'nsjail',
   args,
   deadlineMs,
+  stdin,
+  maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
   jobCgroupDir = null,
   spawnFn = spawn,
   killCgroupFn = killCgroupProcesses,
@@ -159,20 +163,26 @@ async function runWithMonotonicDeadline({
   if (!Number.isInteger(deadlineMs) || deadlineMs <= 0) {
     throw new Error(`Invalid deadlineMs: ${deadlineMs}`);
   }
+  if (!Number.isInteger(maxOutputBytes) || maxOutputBytes <= 0) {
+    throw new Error(`Invalid maxOutputBytes: ${maxOutputBytes}`);
+  }
 
   const startNs = process.hrtime.bigint();
   const deadlineNs = startNs + BigInt(deadlineMs) * 1_000_000n;
 
   return new Promise((resolve, reject) => {
     const child = spawnFn(executable, args, {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     });
 
-    let stdout = '';
-    let stderr = '';
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let totalOutputBytes = 0;
+    let outputLimitExceeded = false;
     let timedOut = false;
     let settled = false;
+    let killing = false;
     let timer = null;
 
     const clearTimer = () => {
@@ -180,6 +190,55 @@ async function runWithMonotonicDeadline({
         clearTimeout(timer);
         timer = null;
       }
+    };
+
+    const killSandbox = () => {
+      if (killing) return;
+      killing = true;
+      Promise.resolve()
+        .then(() =>
+          jobCgroupDir ? killCgroupFn(jobCgroupDir, processKillFn) : undefined
+        )
+        .catch(() => {})
+        .finally(() => {
+          terminateProcessTree(child, processKillFn);
+        });
+    };
+
+    const destroyStreams = () => {
+      try {
+        child.stdin?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        child.stdout?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        child.stderr?.destroy();
+      } catch {
+        // ignore
+      }
+    };
+
+    const appendOutputChunk = (targetChunks, chunk) => {
+      if (settled || outputLimitExceeded) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const remaining = maxOutputBytes - totalOutputBytes;
+      if (buf.length <= remaining) {
+        targetChunks.push(buf);
+        totalOutputBytes += buf.length;
+        return;
+      }
+      if (remaining > 0) {
+        targetChunks.push(buf.subarray(0, remaining));
+        totalOutputBytes += remaining;
+      }
+      outputLimitExceeded = true;
+      destroyStreams();
+      killSandbox();
     };
 
     const scheduleDeadline = () => {
@@ -201,31 +260,53 @@ async function runWithMonotonicDeadline({
     const triggerTimeout = () => {
       if (settled || timedOut) return;
       timedOut = true;
-      Promise.resolve()
-        .then(() =>
-          jobCgroupDir ? killCgroupFn(jobCgroupDir, processKillFn) : undefined
-        )
-        .catch(() => {})
-        .finally(() => {
-          terminateProcessTree(child, processKillFn);
-        });
+      killSandbox();
     };
+
+    if (child.stdin) {
+      child.stdin.on('error', () => {
+        // Ignore EPIPE / stream destruction when sandboxed process exits early
+      });
+      if (stdin !== undefined && stdin !== null) {
+        const inputBuf = Buffer.isBuffer(stdin)
+          ? stdin
+          : Buffer.from(String(stdin), 'utf8');
+        if (inputBuf.length > 0) {
+          child.stdin.end(inputBuf);
+        } else {
+          child.stdin.end();
+        }
+      } else {
+        child.stdin.end();
+      }
+    }
 
     if (child.stdout) {
       child.stdout.on('data', (chunk) => {
-        stdout += chunk.toString();
+        appendOutputChunk(stdoutChunks, chunk);
       });
+      child.stdout.on('error', () => {});
     }
     if (child.stderr) {
       child.stderr.on('data', (chunk) => {
-        stderr += chunk.toString();
+        appendOutputChunk(stderrChunks, chunk);
       });
+      child.stderr.on('error', () => {});
     }
+
+    child.on('exit', () => {
+      try {
+        child.stdin?.destroy();
+      } catch {
+        // ignore
+      }
+    });
 
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
       clearTimer();
+      destroyStreams();
       reject(err);
     });
 
@@ -237,8 +318,10 @@ async function runWithMonotonicDeadline({
       resolve({
         exitCode,
         signal,
-        stdout,
-        stderr,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        outputBytes: totalOutputBytes,
+        outputLimitExceeded,
         timedOut,
         durationMs,
       });
@@ -256,6 +339,8 @@ async function runSandboxedJob({
   srcDir,
   buildDir,
   buildMode = phase === 'compile' ? 'rw' : 'ro',
+  stdin,
+  maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
   limitsOverride = {},
   cgroupOptions = {},
   seccompPolicyPath,
@@ -297,11 +382,19 @@ async function runSandboxedJob({
       extraEnv,
     });
 
-    return await runWithMonotonicDeadline({
+    const result = await runWithMonotonicDeadline({
       args,
       deadlineMs: limits.deadlineMs,
+      stdin,
+      maxOutputBytes,
       jobCgroupDir,
     });
+
+    const cgroupTelemetry = await readCgroupTelemetry(jobCgroupDir);
+    return {
+      ...result,
+      cgroupTelemetry,
+    };
   } finally {
     await cleanupJobCgroup(jobCgroupDir);
   }
@@ -309,6 +402,7 @@ async function runSandboxedJob({
 
 module.exports = {
   DEFAULT_BASE_DIR,
+  DEFAULT_MAX_OUTPUT_BYTES,
   buildNsjailArgs,
   terminateProcessTree,
   runWithMonotonicDeadline,

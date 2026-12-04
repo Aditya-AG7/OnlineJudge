@@ -88,6 +88,49 @@ test('runWithMonotonicDeadline returns normal exit before deadline', async () =>
   });
 
   assert.equal(result.timedOut, false);
+  assert.equal(result.outputLimitExceeded, false);
   assert.equal(result.exitCode, 0);
   assert.equal(result.stdout.trim(), 'fast-ok');
+});
+
+test('runWithMonotonicDeadline handles multiline stdin and early exit EPIPE without crashing', async () => {
+  const multiline = await runWithMonotonicDeadline({
+    executable: process.execPath,
+    args: [
+      '-e',
+      'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(d.trim().split("\\n").length+":"+d.trim()));',
+    ],
+    stdin: 'line1\nline2\nline3\n',
+    deadlineMs: 3000,
+  });
+  assert.equal(multiline.exitCode, 0);
+  assert.equal(multiline.stdout.trim(), '3:line1\nline2\nline3');
+
+  // Child exits immediately while large stdin is written (EPIPE tolerance)
+  const bigStdin = 'A'.repeat(512 * 1024);
+  const earlyExit = await runWithMonotonicDeadline({
+    executable: process.execPath,
+    args: ['-e', 'process.exit(0)'],
+    stdin: bigStdin,
+    deadlineMs: 3000,
+  });
+  assert.equal(earlyExit.exitCode, 0);
+  assert.equal(earlyExit.timedOut, false);
+});
+
+test('runWithMonotonicDeadline enforces combined stdout+stderr limit in bytes rather than chars', async () => {
+  // 4-byte UTF-8 emoji: 300 chars = 1200 bytes > 1024 byte limit
+  const res = await runWithMonotonicDeadline({
+    executable: process.execPath,
+    args: [
+      '-e',
+      'const s = "🚀".repeat(200); process.stdout.write(s); process.stderr.write(s); setTimeout(() => {}, 2000);',
+    ],
+    maxOutputBytes: 1024,
+    deadlineMs: 3000,
+  });
+
+  assert.equal(res.outputLimitExceeded, true);
+  assert.equal(res.timedOut, false);
+  assert.ok(res.outputBytes <= 1024, `outputBytes=${res.outputBytes}`);
 });
