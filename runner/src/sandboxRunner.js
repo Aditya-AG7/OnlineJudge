@@ -156,6 +156,7 @@ async function runWithMonotonicDeadline({
   stdin,
   maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
   jobCgroupDir = null,
+  abortSignal = null,
   spawnFn = spawn,
   killCgroupFn = killCgroupProcesses,
   processKillFn = process.kill,
@@ -181,15 +182,26 @@ async function runWithMonotonicDeadline({
     let totalOutputBytes = 0;
     let outputLimitExceeded = false;
     let timedOut = false;
+    let aborted = false;
     let settled = false;
     let killing = false;
     let timer = null;
 
-    const clearTimer = () => {
+    const clearCleanup = () => {
       if (timer) {
         clearTimeout(timer);
         timer = null;
       }
+      if (abortSignal) {
+        abortSignal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      if (settled || aborted) return;
+      aborted = true;
+      destroyStreams();
+      killSandbox();
     };
 
     const killSandbox = () => {
@@ -305,7 +317,7 @@ async function runWithMonotonicDeadline({
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
-      clearTimer();
+      clearCleanup();
       destroyStreams();
       reject(err);
     });
@@ -313,7 +325,7 @@ async function runWithMonotonicDeadline({
     child.on('close', (exitCode, signal) => {
       if (settled) return;
       settled = true;
-      clearTimer();
+      clearCleanup();
       const durationMs = Number(process.hrtime.bigint() - startNs) / 1e6;
       resolve({
         exitCode,
@@ -323,9 +335,18 @@ async function runWithMonotonicDeadline({
         outputBytes: totalOutputBytes,
         outputLimitExceeded,
         timedOut,
+        aborted,
         durationMs,
       });
     });
+
+    if (abortSignal) {
+      if (abortSignal.aborted) {
+        onAbort();
+        return;
+      }
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+    }
 
     scheduleDeadline();
   });
@@ -341,6 +362,7 @@ async function runSandboxedJob({
   buildMode = phase === 'compile' ? 'rw' : 'ro',
   stdin,
   maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
+  abortSignal = null,
   limitsOverride = {},
   cgroupOptions = {},
   seccompPolicyPath,
@@ -387,6 +409,7 @@ async function runSandboxedJob({
       deadlineMs: limits.deadlineMs,
       stdin,
       maxOutputBytes,
+      abortSignal,
       jobCgroupDir,
     });
 

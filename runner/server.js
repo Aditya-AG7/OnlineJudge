@@ -1,11 +1,7 @@
-const express = require('express');
+const { createApp } = require('./src/app');
 
-const app = express();
+const app = createApp();
 const PORT = Number(process.env.PORT) || 8080;
-
-app.get('/health', (_req, res) => {
-  res.status(200).json({ status: 'ok', service: 'runner' });
-});
 
 if (require.main === module) {
   const server = app.listen(PORT, () => {

@@ -150,6 +150,7 @@ async function executeJob(
     sourceCode,
     testCases = [],
     maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
+    abortSignal = null,
     compileLimitsOverride = {},
     executionLimitsOverride = {},
     workspaceOptions = {},
@@ -197,6 +198,7 @@ async function executeJob(
         buildDir: workspace.buildDir,
         buildMode: 'rw',
         maxOutputBytes,
+        abortSignal,
         limitsOverride: compileLimitsOverride,
         cgroupOptions,
         seccompPolicyDir,
@@ -238,6 +240,16 @@ async function executeJob(
     }
 
     for (let i = 0; i < testCases.length; i += 1) {
+      if (abortSignal?.aborted) {
+        return {
+          jobId,
+          language,
+          status: RESULT_STATUS.INTERNAL_ERROR,
+          compile: compileResult,
+          executions,
+          error: { code: 'CLIENT_ABORTED', message: 'Request aborted' },
+        };
+      }
       const tc = testCases[i] ?? {};
       const tcId = tc.id !== undefined ? String(tc.id) : String(i);
       const stdin = tc.stdin !== undefined && tc.stdin !== null ? tc.stdin : '';
@@ -252,6 +264,7 @@ async function executeJob(
         buildMode: langConfig.executeBuildMode,
         stdin,
         maxOutputBytes,
+        abortSignal,
         limitsOverride: executionLimitsOverride,
         cgroupOptions,
         seccompPolicyDir,
