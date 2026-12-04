@@ -1,0 +1,119 @@
+/*
+ * Kafel seccomp-bpf execution policy for Python 3.12 runtime.
+ * Default-deny with explicit allowlist; x86_64.
+ */
+#define CLONE_NS_FLAGS 0x7e020080
+
+POLICY exec_python {
+  ALLOW {
+    clone(flags) { (flags & CLONE_NS_FLAGS) == 0 },
+    wait4,
+    execve,
+    exit,
+    exit_group,
+
+    /* File and temp workspace operations */
+    read,
+    write,
+    pread64,
+    pwrite64,
+    readv,
+    writev,
+    open,
+    openat,
+    close,
+    newstat,
+    newlstat,
+    newfstat,
+    newfstatat,
+    SYSCALL[332], /* statx */
+    statfs,
+    fstatfs,
+    lseek,
+    access,
+    faccessat,
+    SYSCALL[439], /* faccessat2 */
+    readlink,
+    readlinkat,
+    getcwd,
+    getdents,
+    getdents64,
+    fcntl,
+    flock,
+    ioctl,
+    dup,
+    dup2,
+    dup3,
+    pipe2,
+    ftruncate,
+    truncate,
+    rename,
+    renameat,
+    renameat2,
+    unlink,
+    unlinkat,
+    mkdir,
+    mkdirat,
+    rmdir,
+    chmod,
+    fchmod,
+    umask,
+
+    /* Memory management */
+    mmap,
+    mprotect,
+    munmap,
+    mremap,
+    madvise,
+    brk,
+    arch_prctl,
+    set_tid_address,
+    set_robust_list,
+    SYSCALL[334], /* rseq */
+    membarrier,
+
+    /* Signals, threads, polling, and timing */
+    rt_sigaction,
+    rt_sigprocmask,
+    rt_sigreturn,
+    restart_syscall,
+    sigaltstack,
+    tgkill,
+    futex,
+    sched_yield,
+    sched_getaffinity,
+    epoll_create1,
+    epoll_ctl,
+    epoll_wait,
+    epoll_pwait,
+    poll,
+    ppoll,
+    select,
+    clock_gettime,
+    clock_getres,
+    clock_nanosleep,
+    nanosleep,
+    gettimeofday,
+    prlimit64,
+    getrlimit,
+    getrusage,
+    sysinfo,
+    newuname,
+    getrandom,
+    getpid,
+    getppid,
+    gettid,
+    getuid,
+    geteuid,
+    getgid,
+    getegid,
+    getgroups,
+    prctl
+  },
+
+  ERRNO(38) {
+    SYSCALL[435] /* clone3 */
+  }
+}
+
+USE exec_python DEFAULT KILL_PROCESS

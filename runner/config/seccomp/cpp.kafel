@@ -1,0 +1,90 @@
+/*
+ * Kafel seccomp-bpf execution policy for C++ binaries.
+ * Default-deny with explicit allowlist; x86_64.
+ */
+#define CLONE_NS_FLAGS 0x7e020080
+
+POLICY exec_cpp {
+  ALLOW {
+    execve,
+    exit,
+    exit_group,
+    clone(flags) { (flags & CLONE_NS_FLAGS) == 0 },
+
+    /* Basic I/O and read-only filesystem lookups */
+    read,
+    write,
+    pread64,
+    pwrite64,
+    readv,
+    writev,
+    openat,
+    close,
+    newstat,
+    newlstat,
+    newfstat,
+    newfstatat,
+    SYSCALL[332], /* statx */
+    lseek,
+    access,
+    SYSCALL[439], /* faccessat2 */
+    readlink,
+    readlinkat,
+    getcwd,
+    getdents64,
+    fcntl,
+    ioctl,
+    dup,
+    dup2,
+    dup3,
+    pipe2,
+    ftruncate,
+
+    /* Memory management and dynamic linking */
+    mmap,
+    mprotect,
+    munmap,
+    mremap,
+    madvise,
+    brk,
+    arch_prctl,
+    set_tid_address,
+    set_robust_list,
+    SYSCALL[334], /* rseq */
+    membarrier,
+
+    /* Signals, synchronization, and timing */
+    rt_sigaction,
+    rt_sigprocmask,
+    rt_sigreturn,
+    restart_syscall,
+    sigaltstack,
+    tgkill,
+    futex,
+    sched_yield,
+    sched_getaffinity,
+    clock_gettime,
+    clock_getres,
+    clock_nanosleep,
+    nanosleep,
+    gettimeofday,
+    prlimit64,
+    getrlimit,
+    getrusage,
+    sysinfo,
+    newuname,
+    getrandom,
+    getpid,
+    gettid,
+    getuid,
+    geteuid,
+    getgid,
+    getegid
+  },
+
+  ERRNO(38) {
+    SYSCALL[435] /* clone3 */
+  }
+}
+
+USE exec_cpp DEFAULT KILL_PROCESS

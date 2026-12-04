@@ -24,6 +24,7 @@ test('execution limits match approved specification for all languages', () => {
   assert.equal(EXECUTION_LIMITS.javascript.memoryBytes, 268435456);
   assert.equal(EXECUTION_LIMITS.javascript.pidsMax, 30);
   assert.equal(EXECUTION_LIMITS.javascript.cpuMsPerSec, 1000);
+  assert.equal(EXECUTION_LIMITS.javascript.rlimitAsMb, 4096);
 
   assert.equal(EXECUTION_LIMITS.java.memoryBytes, 536870912);
   assert.equal(EXECUTION_LIMITS.java.pidsMax, 30);

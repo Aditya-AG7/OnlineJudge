@@ -1,0 +1,117 @@
+/*
+ * Kafel seccomp-bpf execution policy for Node.js 22 (V8 + libuv) runtime.
+ * Default-deny with explicit allowlist; x86_64.
+ */
+#define CLONE_NS_FLAGS 0x7e020080
+
+POLICY exec_javascript {
+  ALLOW {
+    /* V8/libuv thread pool and worker threads (namespace flags blocked) */
+    clone(flags) { (flags & CLONE_NS_FLAGS) == 0 },
+    execve,
+    exit,
+    exit_group,
+
+    /* File and descriptor operations */
+    read,
+    write,
+    pread64,
+    pwrite64,
+    readv,
+    writev,
+    open,
+    openat,
+    close,
+    newstat,
+    newlstat,
+    newfstat,
+    newfstatat,
+    SYSCALL[332], /* statx */
+    statfs,
+    fstatfs,
+    lseek,
+    access,
+    faccessat,
+    SYSCALL[439], /* faccessat2 */
+    readlink,
+    readlinkat,
+    getcwd,
+    getdents,
+    getdents64,
+    fcntl,
+    ioctl,
+    dup,
+    dup2,
+    dup3,
+    pipe,
+    pipe2,
+    ftruncate,
+
+    /* V8 heap, JIT, and memory mapping */
+    mmap,
+    mprotect,
+    munmap,
+    mremap,
+    madvise,
+    brk,
+    arch_prctl,
+    set_tid_address,
+    set_robust_list,
+    SYSCALL[334], /* rseq */
+    membarrier,
+
+    /* libuv event loop, signals, and synchronization */
+    rt_sigaction,
+    rt_sigprocmask,
+    rt_sigreturn,
+    restart_syscall,
+    sigaltstack,
+    tgkill,
+    futex,
+    sched_yield,
+    sched_getaffinity,
+    epoll_create1,
+    epoll_ctl,
+    epoll_wait,
+    epoll_pwait,
+    SYSCALL[441], /* epoll_pwait2 */
+    eventfd2,
+    poll,
+    ppoll,
+
+    /* Timing, resource limits, and process metadata */
+    clock_gettime,
+    clock_getres,
+    clock_nanosleep,
+    nanosleep,
+    gettimeofday,
+    prlimit64,
+    getrlimit,
+    getrusage,
+    sysinfo,
+    newuname,
+    getrandom,
+    getpid,
+    getppid,
+    gettid,
+    getuid,
+    geteuid,
+    getgid,
+    getegid,
+    getgroups,
+    prctl,
+    capget,
+    getsockname,
+    getsockopt
+  },
+
+  /* Force glibc 2.34+ clone3() -> clone() and libuv io_uring -> epoll fallback */
+  ERRNO(38) {
+    SYSCALL[435], /* clone3 */
+    SYSCALL[425], /* io_uring_setup */
+    SYSCALL[426], /* io_uring_enter */
+    SYSCALL[427]  /* io_uring_register */
+  }
+}
+
+USE exec_javascript DEFAULT KILL_PROCESS

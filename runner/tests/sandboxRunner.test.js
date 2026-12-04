@@ -30,6 +30,7 @@ test('buildNsjailArgs constructs cgroups v2 flags and resource units without v1 
   assert.match(joined, /--rlimit_fsize 16/);
   assert.match(joined, /--rlimit_stack 64/);
   assert.match(joined, /--time_limit 5/);
+  assert.match(joined, /--seccomp_policy .*c\.kafel/);
 
   assert.doesNotMatch(joined, /--cgroup_mem_parent/);
   assert.doesNotMatch(joined, /--cgroup_pids_parent/);
@@ -38,6 +39,7 @@ test('buildNsjailArgs constructs cgroups v2 flags and resource units without v1 
 
   const compileArgs = buildNsjailArgs({
     language: 'cpp',
+    phase: 'compile',
     command: ['/opt/toolchain/bin/g++', '/sandbox/src/main.cpp', '-o', '/sandbox/build/main'],
     srcDir: '/opt/onlinejudge/jobs/j1/src',
     buildDir: '/opt/onlinejudge/jobs/j1/build',
@@ -48,7 +50,22 @@ test('buildNsjailArgs constructs cgroups v2 flags and resource units without v1 
   const compileJoined = compileArgs.join(' ');
   assert.match(compileJoined, /--cgroup_mem_max 536870912/);
   assert.match(compileJoined, /--cgroup_pids_max 32/);
+  assert.match(compileJoined, /--seccomp_policy .*compile\.kafel/);
   assert.match(compileJoined, /--bindmount \/opt\/onlinejudge\/jobs\/j1\/build:\/sandbox\/build/);
+
+  assert.throws(
+    () =>
+      buildNsjailArgs({
+        language: 'c',
+        phase: 'execute',
+        command: ['/sandbox/build/main'],
+        srcDir: '/opt/onlinejudge/jobs/j1/src',
+        jobCgroupDir: '/sys/fs/cgroup/oj-jobs/j1',
+        limits,
+        seccompPolicyPath: '/nonexistent/missing.kafel',
+      }),
+    /Required seccomp policy file not found/
+  );
 });
 
 test('runWithMonotonicDeadline enforces millisecond deadline and kills process tree', async () => {

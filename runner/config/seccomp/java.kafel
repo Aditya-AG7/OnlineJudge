@@ -1,0 +1,129 @@
+/*
+ * Kafel seccomp-bpf execution policy for OpenJDK 17 JVM runtime.
+ * Default-deny with explicit allowlist; x86_64.
+ */
+#define CLONE_NS_FLAGS 0x7e020080
+
+POLICY exec_java {
+  ALLOW {
+    /* JVM worker, GC, and user thread creation (namespace flags blocked) */
+    clone(flags) { (flags & CLONE_NS_FLAGS) == 0 },
+    execve,
+    exit,
+    exit_group,
+
+    /* File and classloader operations */
+    read,
+    write,
+    pread64,
+    pwrite64,
+    readv,
+    writev,
+    open,
+    openat,
+    close,
+    newstat,
+    newlstat,
+    newfstat,
+    newfstatat,
+    SYSCALL[332], /* statx */
+    statfs,
+    fstatfs,
+    lseek,
+    access,
+    faccessat,
+    SYSCALL[439], /* faccessat2 */
+    readlink,
+    readlinkat,
+    getcwd,
+    fchdir,
+    getdents,
+    getdents64,
+    fcntl,
+    flock,
+    ioctl,
+    dup,
+    dup2,
+    dup3,
+    pipe2,
+    ftruncate,
+    unlink,
+    unlinkat,
+    mkdir,
+    mkdirat,
+
+    /* Local UNIX domain sockets only (required by JVM/glibc NSS); external families blocked below */
+    socket(domain, type, protocol) { domain == 1 },
+    socketpair(domain, type, protocol) { domain == 1 },
+    connect,
+    getsockname,
+    setsockopt,
+
+    /* JVM heap, JIT code cache, and memory mapping */
+    mmap,
+    mprotect,
+    munmap,
+    mremap,
+    madvise,
+    brk,
+    arch_prctl,
+    set_tid_address,
+    set_robust_list,
+    SYSCALL[334], /* rseq */
+    membarrier,
+
+    /* Signals, futexes, and thread scheduling */
+    rt_sigaction,
+    rt_sigprocmask,
+    rt_sigreturn,
+    restart_syscall,
+    sigaltstack,
+    tgkill,
+    tkill,
+    futex,
+    sched_yield,
+    sched_getaffinity,
+    sched_setaffinity,
+    epoll_create1,
+    epoll_ctl,
+    epoll_wait,
+    epoll_pwait,
+    eventfd2,
+    poll,
+    ppoll,
+
+    /* Timing, resource limits, and process metadata */
+    clock_gettime,
+    clock_getres,
+    clock_nanosleep,
+    nanosleep,
+    gettimeofday,
+    prlimit64,
+    getrlimit,
+    setrlimit,
+    getrusage,
+    sysinfo,
+    newuname,
+    getrandom,
+    getpid,
+    getppid,
+    gettid,
+    getuid,
+    geteuid,
+    getgid,
+    getegid,
+    getgroups,
+    prctl
+  },
+
+  /* Deny non-UNIX socket families (AF_INET/AF_INET6/AF_NETLINK) at seccomp layer */
+  ERRNO(97) {
+    socket
+  },
+
+  ERRNO(38) {
+    SYSCALL[435] /* clone3 */
+  }
+}
+
+USE exec_java DEFAULT KILL_PROCESS

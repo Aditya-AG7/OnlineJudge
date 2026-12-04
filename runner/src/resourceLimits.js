@@ -35,7 +35,7 @@ const EXECUTION_LIMITS = Object.freeze({
     memoryBytes: 268435456, // 256 MiB
     pidsMax: 30,
     cpuMsPerSec: DEFAULT_CPU_MS_PER_SEC,
-    rlimitAsMb: 1024,
+    rlimitAsMb: 4096,
     rlimitFsizeMb: 16,
     rlimitStackMb: 64,
     deadlineMs: 5000,

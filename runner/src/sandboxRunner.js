@@ -11,11 +11,13 @@ const {
   killCgroupProcesses,
   cleanupJobCgroup,
 } = require('./cgroups');
+const { resolveSeccompPolicySync } = require('./seccomp');
 
 const DEFAULT_BASE_DIR = process.env.ONLINEJUDGE_BASE_DIR || '/opt/onlinejudge';
 
 function buildNsjailArgs({
   language,
+  phase = 'execute',
   command,
   rootfsDir,
   toolchainDir,
@@ -24,6 +26,8 @@ function buildNsjailArgs({
   buildMode = 'none',
   jobCgroupDir,
   limits,
+  seccompPolicyPath,
+  seccompPolicyDir,
   quiet = true,
   extraEnv = {},
 }) {
@@ -34,6 +38,12 @@ function buildNsjailArgs({
     throw new Error('jobCgroupDir is required to enforce cgroups v2 limits');
   }
   const validatedLimits = validateLimits(limits);
+  const resolvedSeccompPolicy = resolveSeccompPolicySync({
+    language,
+    phase,
+    policyDir: seccompPolicyDir,
+    overridePath: seccompPolicyPath,
+  });
   const timeLimitSeconds = toNsjailTimeLimitSeconds(validatedLimits.deadlineMs);
 
   const resolvedRootfs =
@@ -74,6 +84,8 @@ function buildNsjailArgs({
     '256',
     '--time_limit',
     String(timeLimitSeconds),
+    '--seccomp_policy',
+    resolvedSeccompPolicy,
     '--env',
     'PATH=/opt/toolchain/bin:/usr/bin:/bin',
     '--env',
@@ -246,6 +258,8 @@ async function runSandboxedJob({
   buildMode = phase === 'compile' ? 'rw' : 'ro',
   limitsOverride = {},
   cgroupOptions = {},
+  seccompPolicyPath,
+  seccompPolicyDir,
   rootfsDir,
   toolchainDir,
   quiet = true,
@@ -256,11 +270,20 @@ async function runSandboxedJob({
       ? getCompileLimits(limitsOverride)
       : getExecutionLimits(language, limitsOverride);
 
+  // Fail closed before creating cgroups if required seccomp policy is missing or invalid
+  const resolvedSeccompPolicy = resolveSeccompPolicySync({
+    language,
+    phase,
+    policyDir: seccompPolicyDir,
+    overridePath: seccompPolicyPath,
+  });
+
   const { jobCgroupDir } = await createJobCgroup(jobId, cgroupOptions);
 
   try {
     const args = buildNsjailArgs({
       language,
+      phase,
       command,
       rootfsDir,
       toolchainDir,
@@ -269,6 +292,7 @@ async function runSandboxedJob({
       buildMode,
       jobCgroupDir,
       limits,
+      seccompPolicyPath: resolvedSeccompPolicy,
       quiet,
       extraEnv,
     });
