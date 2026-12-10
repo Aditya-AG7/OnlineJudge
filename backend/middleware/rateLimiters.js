@@ -55,11 +55,31 @@ function createRateLimiters(rateLimits = DEFAULT_RATE_LIMITS) {
     handler: buildLimitHandler('Too many code formatting requests, please wait a moment and try again.'),
   });
 
+  const runLimiter = rateLimit({
+    windowMs: rateLimits.runWindowMs ?? DEFAULT_RATE_LIMITS.runWindowMs,
+    limit: rateLimits.runMax ?? DEFAULT_RATE_LIMITS.runMax,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    keyGenerator: getAuthenticatedUserKey,
+    handler: buildLimitHandler('Too many code run requests, please wait a moment and try again.'),
+  });
+
+  const submitLimiter = rateLimit({
+    windowMs: rateLimits.submitWindowMs ?? DEFAULT_RATE_LIMITS.submitWindowMs,
+    limit: rateLimits.submitMax ?? DEFAULT_RATE_LIMITS.submitMax,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    keyGenerator: getAuthenticatedUserKey,
+    handler: buildLimitHandler('Too many submission requests, please wait a moment and try again.'),
+  });
+
   return {
     generalLimiter,
     authLimiter,
     aiHintLimiter,
     formatLimiter,
+    runLimiter,
+    submitLimiter,
   };
 }
 

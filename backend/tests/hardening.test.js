@@ -67,7 +67,7 @@ test('Phase 10.1 Backend Hardening Suite', async (t) => {
     let connected = true;
     const config = loadAndValidateConfig(
       { NODE_ENV: 'development', JWT_SECRET: TEST_SECRET },
-      { requireMongoUri: false }
+      { requireMongoUri: false, requireRunnerConfig: false }
     );
     const app = createApp({ config, isDBConnected: () => connected });
 
@@ -148,23 +148,23 @@ test('Phase 10.1 Backend Hardening Suite', async (t) => {
 
     // Invalid body limits and rate limit numbers fail startup
     assert.throws(
-      () => loadAndValidateConfig({ NODE_ENV: 'development', JWT_SECRET: TEST_SECRET, JSON_BODY_LIMIT_AUTH: '50mb' }, { requireMongoUri: false }),
+      () => loadAndValidateConfig({ NODE_ENV: 'development', JWT_SECRET: TEST_SECRET, JSON_BODY_LIMIT_AUTH: '50mb' }, { requireMongoUri: false, requireRunnerConfig: false }),
       /JSON_BODY_LIMIT_AUTH/
     );
     assert.throws(
-      () => loadAndValidateConfig({ NODE_ENV: 'development', JWT_SECRET: TEST_SECRET, JSON_BODY_LIMIT_DEFAULT: '100b' }, { requireMongoUri: false }),
+      () => loadAndValidateConfig({ NODE_ENV: 'development', JWT_SECRET: TEST_SECRET, JSON_BODY_LIMIT_DEFAULT: '100b' }, { requireMongoUri: false, requireRunnerConfig: false }),
       /JSON_BODY_LIMIT_DEFAULT/
     );
     assert.throws(
-      () => loadAndValidateConfig({ NODE_ENV: 'development', JWT_SECRET: TEST_SECRET, RATE_LIMIT_GENERAL_MAX: '0' }, { requireMongoUri: false }),
+      () => loadAndValidateConfig({ NODE_ENV: 'development', JWT_SECRET: TEST_SECRET, RATE_LIMIT_GENERAL_MAX: '0' }, { requireMongoUri: false, requireRunnerConfig: false }),
       /RATE_LIMIT_GENERAL_MAX/
     );
     assert.throws(
-      () => loadAndValidateConfig({ NODE_ENV: 'development', JWT_SECRET: TEST_SECRET, FORMAT_MAX_CONCURRENT_JOBS: '1.5' }, { requireMongoUri: false }),
+      () => loadAndValidateConfig({ NODE_ENV: 'development', JWT_SECRET: TEST_SECRET, FORMAT_MAX_CONCURRENT_JOBS: '1.5' }, { requireMongoUri: false, requireRunnerConfig: false }),
       /FORMAT_MAX_CONCURRENT_JOBS/
     );
     assert.throws(
-      () => loadAndValidateConfig({ NODE_ENV: 'development', JWT_SECRET: TEST_SECRET, FORMAT_ENABLE_NATIVE: 'yes' }, { requireMongoUri: false }),
+      () => loadAndValidateConfig({ NODE_ENV: 'development', JWT_SECRET: TEST_SECRET, FORMAT_ENABLE_NATIVE: 'yes' }, { requireMongoUri: false, requireRunnerConfig: false }),
       /FORMAT_ENABLE_NATIVE/
     );
 
@@ -174,6 +174,7 @@ test('Phase 10.1 Backend Hardening Suite', async (t) => {
       MONGO_URI: 'mongodb+srv://u:p@cluster/db',
       JWT_SECRET: TEST_SECRET,
       FRONTEND_URL: 'https://oj.vercel.app/',
+      RUNNER_API_SECRET: TEST_SECRET,
     });
     assert.equal(prodConfig.formatConfig.enableNative, false);
     assert.equal(prodConfig.formatConfig.enablePython, false);
@@ -182,7 +183,7 @@ test('Phase 10.1 Backend Hardening Suite', async (t) => {
     let listened = false;
     await assert.rejects(
       () => startServer({
-        env: { NODE_ENV: 'production', JWT_SECRET: TEST_SECRET },
+        env: { NODE_ENV: 'production', JWT_SECRET: TEST_SECRET, RUNNER_API_SECRET: TEST_SECRET },
         connectDB: async () => {
           listened = true;
         },
@@ -198,6 +199,7 @@ test('Phase 10.1 Backend Hardening Suite', async (t) => {
       MONGO_URI: 'mongodb+srv://u:p@cluster/db',
       JWT_SECRET: TEST_SECRET,
       FRONTEND_URL: 'https://online-judge.vercel.app/',
+      RUNNER_API_SECRET: TEST_SECRET,
     });
     assert.deepEqual(prodConfig.allowedOrigins, ['https://online-judge.vercel.app']);
     assert.equal(prodConfig.trustProxyHops, 1);
@@ -231,7 +233,7 @@ test('Phase 10.1 Backend Hardening Suite', async (t) => {
 
     const devConfig = loadAndValidateConfig(
       { NODE_ENV: 'development', JWT_SECRET: TEST_SECRET },
-      { requireMongoUri: false }
+      { requireMongoUri: false, requireRunnerConfig: false }
     );
     const devApp = createApp({ config: devConfig, isDBConnected: () => true });
     await withServer(devApp, async (baseUrl) => {
@@ -300,7 +302,7 @@ test('Phase 10.1 Backend Hardening Suite', async (t) => {
 
       const config = loadAndValidateConfig(
         { NODE_ENV: 'development', JWT_SECRET: TEST_SECRET },
-        { requireMongoUri: false }
+        { requireMongoUri: false, requireRunnerConfig: false }
       );
       const app = createApp({ config, isDBConnected: () => true });
       await withServer(app, async (baseUrl) => {
@@ -328,7 +330,7 @@ test('Phase 10.1 Backend Hardening Suite', async (t) => {
   await t.test('Rate limiters execute BEFORE JSON body parsing and return 429 on malformed JSON once limited', async () => {
     const config = loadAndValidateConfig(
       { NODE_ENV: 'development', JWT_SECRET: TEST_SECRET },
-      { requireMongoUri: false }
+      { requireMongoUri: false, requireRunnerConfig: false }
     );
     const rateLimiters = createRateLimiters({
       generalWindowMs: 60_000,
@@ -426,7 +428,7 @@ test('Phase 10.1 Backend Hardening Suite', async (t) => {
     try {
       const config = loadAndValidateConfig(
         { NODE_ENV: 'development', JWT_SECRET: TEST_SECRET },
-        { requireMongoUri: false }
+        { requireMongoUri: false, requireRunnerConfig: false }
       );
       const app = createApp({ config, isDBConnected: () => true });
       const adminToken = jwt.sign({ id: 'admin-1', username: 'admin', type: 'admin' }, TEST_SECRET);
@@ -492,6 +494,7 @@ test('Phase 10.1 Backend Hardening Suite', async (t) => {
       MONGO_URI: 'mongodb+srv://u:p@cluster/db',
       JWT_SECRET: TEST_SECRET,
       FRONTEND_URL: 'https://oj.vercel.app',
+      RUNNER_API_SECRET: TEST_SECRET,
     });
     const prodApp = createApp({ config: prodConfig, isDBConnected: () => true });
     const userToken = jwt.sign({ id: 'fmt-user-1', username: 'fmtuser', type: 'user' }, TEST_SECRET);
@@ -545,7 +548,7 @@ test('Phase 10.1 Backend Hardening Suite', async (t) => {
     // 2. Development mode keeps clang-format working for C, C++, Java (real native process) while Python stays disabled
     const devConfig = loadAndValidateConfig(
       { NODE_ENV: 'development', JWT_SECRET: TEST_SECRET },
-      { requireMongoUri: false }
+      { requireMongoUri: false, requireRunnerConfig: false }
     );
     const devApp = createApp({ config: devConfig, isDBConnected: () => true });
     await withServer(devApp, async (baseUrl) => {

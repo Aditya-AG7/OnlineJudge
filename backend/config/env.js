@@ -35,6 +35,17 @@ const DEFAULT_FORMAT_CONFIG = Object.freeze({
   workerMaxOldSpaceMb: 64,
 });
 
+const DEFAULT_RUNNER_CONFIG = Object.freeze({
+  enabled: true,
+  baseUrl: 'http://runner:8080',
+  maxConcurrentJobs: 1,
+  maxQueueSize: 3,
+  queueTimeoutMs: 15_000,
+  maxPerUserOutstanding: 1,
+  maxEvalTimeoutMs: 180_000,
+  recoveryCooldownMs: 1_500,
+});
+
 const DEFAULT_RATE_LIMITS = Object.freeze({
   generalWindowMs: 60_000,
   generalMax: 120,
@@ -44,7 +55,18 @@ const DEFAULT_RATE_LIMITS = Object.freeze({
   aiHintMax: 5,
   formatWindowMs: 60_000,
   formatMax: 10,
+  runWindowMs: 60_000,
+  runMax: 10,
+  submitWindowMs: 60_000,
+  submitMax: 5,
 });
+
+const WEAK_RUNNER_SECRETS = new Set([
+  ...WEAK_JWT_SECRETS,
+  'replace-with-strong-shared-secret',
+  'runner-secret',
+  'runner_api_secret',
+]);
 
 function parsePositiveIntEnv(rawValue, fallback, name) {
   if (rawValue === undefined || rawValue === null || String(rawValue).trim() === '') {
@@ -203,7 +225,58 @@ function parseBooleanEnv(rawValue, fallback, name) {
   throw new Error(`Invalid configuration: ${name} must be "true" or "false"`);
 }
 
-function loadAndValidateConfig(env = process.env, { requireMongoUri = true } = {}) {
+function validateRunnerBaseUrl(rawUrl) {
+  const value = (rawUrl === undefined || rawUrl === null || String(rawUrl).trim() === '')
+    ? DEFAULT_RUNNER_CONFIG.baseUrl
+    : String(rawUrl).trim().replace(/\/+$/, '');
+
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`Invalid configuration: RUNNER_BASE_URL "${value}" is not a valid URL`);
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Invalid configuration: RUNNER_BASE_URL must use http:// or https://');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Invalid configuration: RUNNER_BASE_URL must not contain credentials');
+  }
+  if (parsed.pathname !== '/' || parsed.search || parsed.hash) {
+    throw new Error('Invalid configuration: RUNNER_BASE_URL must not include a path, query, or fragment');
+  }
+
+  return parsed.origin;
+}
+
+function validateRunnerApiSecret(secret, { isProduction, executionEnabled }) {
+  if (!executionEnabled) {
+    return typeof secret === 'string' ? secret : '';
+  }
+
+  if (typeof secret !== 'string' || secret.trim().length === 0) {
+    throw new Error('Missing required configuration: RUNNER_API_SECRET must be set when execution is enabled');
+  }
+
+  const trimmed = secret.trim();
+  if (isProduction) {
+    if (trimmed.length < MIN_PROD_JWT_SECRET_LENGTH) {
+      throw new Error(
+        `Invalid configuration: production RUNNER_API_SECRET must be at least ${MIN_PROD_JWT_SECRET_LENGTH} characters`
+      );
+    }
+    if (WEAK_RUNNER_SECRETS.has(trimmed.toLowerCase())) {
+      throw new Error('Invalid configuration: production RUNNER_API_SECRET must not use a weak or placeholder value');
+    }
+    if (new Set(trimmed).size < 8) {
+      throw new Error('Invalid configuration: production RUNNER_API_SECRET has insufficient character diversity');
+    }
+  }
+  return trimmed;
+}
+
+function loadAndValidateConfig(env = process.env, { requireMongoUri = true, requireRunnerConfig = true } = {}) {
   const nodeEnv = env.NODE_ENV || 'development';
   const isProduction = nodeEnv === 'production';
 
@@ -255,6 +328,62 @@ function loadAndValidateConfig(env = process.env, { requireMongoUri = true } = {
     ),
   };
 
+  const executionEnabled = parseBooleanEnv(
+    env.EXECUTION_ENABLED,
+    DEFAULT_RUNNER_CONFIG.enabled,
+    'EXECUTION_ENABLED'
+  );
+
+  const runnerMaxConcurrentJobs = parsePositiveIntEnv(
+    env.RUNNER_MAX_CONCURRENT_JOBS,
+    DEFAULT_RUNNER_CONFIG.maxConcurrentJobs,
+    'RUNNER_MAX_CONCURRENT_JOBS'
+  );
+  if (runnerMaxConcurrentJobs > 4) {
+    throw new Error('Invalid configuration: RUNNER_MAX_CONCURRENT_JOBS must not exceed 4');
+  }
+
+  const runnerMaxQueueSize = parsePositiveIntEnv(
+    env.RUNNER_MAX_QUEUE_SIZE,
+    DEFAULT_RUNNER_CONFIG.maxQueueSize,
+    'RUNNER_MAX_QUEUE_SIZE'
+  );
+  if (runnerMaxQueueSize > 50) {
+    throw new Error('Invalid configuration: RUNNER_MAX_QUEUE_SIZE must not exceed 50');
+  }
+
+  const runnerQueueTimeoutMs = parsePositiveIntEnv(
+    env.RUNNER_QUEUE_TIMEOUT_MS,
+    DEFAULT_RUNNER_CONFIG.queueTimeoutMs,
+    'RUNNER_QUEUE_TIMEOUT_MS'
+  );
+  if (runnerQueueTimeoutMs > 120_000) {
+    throw new Error('Invalid configuration: RUNNER_QUEUE_TIMEOUT_MS must not exceed 120000');
+  }
+
+  const runnerMaxEvalTimeoutMs = parsePositiveIntEnv(
+    env.RUNNER_MAX_EVAL_TIMEOUT_MS,
+    DEFAULT_RUNNER_CONFIG.maxEvalTimeoutMs,
+    'RUNNER_MAX_EVAL_TIMEOUT_MS'
+  );
+  if (runnerMaxEvalTimeoutMs > 600_000) {
+    throw new Error('Invalid configuration: RUNNER_MAX_EVAL_TIMEOUT_MS must not exceed 600000');
+  }
+
+  const runnerConfig = {
+    enabled: executionEnabled,
+    baseUrl: validateRunnerBaseUrl(env.RUNNER_BASE_URL),
+    apiSecret: requireRunnerConfig
+      ? validateRunnerApiSecret(env.RUNNER_API_SECRET, { isProduction, executionEnabled })
+      : (typeof env.RUNNER_API_SECRET === 'string' ? env.RUNNER_API_SECRET.trim() : ''),
+    maxConcurrentJobs: runnerMaxConcurrentJobs,
+    maxQueueSize: runnerMaxQueueSize,
+    queueTimeoutMs: runnerQueueTimeoutMs,
+    maxPerUserOutstanding: DEFAULT_RUNNER_CONFIG.maxPerUserOutstanding,
+    maxEvalTimeoutMs: runnerMaxEvalTimeoutMs,
+    recoveryCooldownMs: DEFAULT_RUNNER_CONFIG.recoveryCooldownMs,
+  };
+
   const rateLimits = {
     generalWindowMs: parsePositiveIntEnv(
       env.RATE_LIMIT_GENERAL_WINDOW_MS,
@@ -296,6 +425,26 @@ function loadAndValidateConfig(env = process.env, { requireMongoUri = true } = {
       DEFAULT_RATE_LIMITS.formatMax,
       'RATE_LIMIT_FORMAT_MAX'
     ),
+    runWindowMs: parsePositiveIntEnv(
+      env.RATE_LIMIT_RUN_WINDOW_MS,
+      DEFAULT_RATE_LIMITS.runWindowMs,
+      'RATE_LIMIT_RUN_WINDOW_MS'
+    ),
+    runMax: parsePositiveIntEnv(
+      env.RATE_LIMIT_RUN_MAX,
+      DEFAULT_RATE_LIMITS.runMax,
+      'RATE_LIMIT_RUN_MAX'
+    ),
+    submitWindowMs: parsePositiveIntEnv(
+      env.RATE_LIMIT_SUBMIT_WINDOW_MS,
+      DEFAULT_RATE_LIMITS.submitWindowMs,
+      'RATE_LIMIT_SUBMIT_WINDOW_MS'
+    ),
+    submitMax: parsePositiveIntEnv(
+      env.RATE_LIMIT_SUBMIT_MAX,
+      DEFAULT_RATE_LIMITS.submitMax,
+      'RATE_LIMIT_SUBMIT_MAX'
+    ),
   };
 
   return {
@@ -308,6 +457,7 @@ function loadAndValidateConfig(env = process.env, { requireMongoUri = true } = {
     allowedOrigins,
     bodyLimits,
     formatConfig,
+    runnerConfig,
     trustProxyHops: isProduction ? 1 : false,
     rateLimits,
   };
@@ -317,6 +467,7 @@ module.exports = {
   DEFAULT_DEV_FRONTEND_ORIGINS,
   DEFAULT_BODY_LIMITS,
   DEFAULT_FORMAT_CONFIG,
+  DEFAULT_RUNNER_CONFIG,
   DEFAULT_RATE_LIMITS,
   MIN_PROD_JWT_SECRET_LENGTH,
   MAX_CONFIGURED_BODY_LIMIT_BYTES,
@@ -327,5 +478,7 @@ module.exports = {
   parseBooleanEnv,
   validateJwtSecret,
   validateMongoUri,
+  validateRunnerBaseUrl,
+  validateRunnerApiSecret,
   loadAndValidateConfig,
 };

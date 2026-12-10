@@ -75,3 +75,62 @@ test('evaluateExecutionResults returns Accepted only when all test cases pass an
   );
   assert.equal(internalErr.verdict, VERDICT.INTERNAL_ERROR);
 });
+
+test('evaluateExecutionResults bounds diagnostics to 8 KiB, strips hidden stderr, omits stdout, and caps total response', () => {
+  const cases = [
+    { id: 's1', input: '1', expected_output: 'ok', is_sample: true },
+    { id: 'h1', input: '2', expected_output: 'ok', is_sample: false },
+  ];
+
+  // Multibyte UTF-8 stderr (~3 bytes per char * 5000 = 15 KB)
+  const multibyteStderr = 'अ'.repeat(5000);
+  const evalOut = evaluateExecutionResults(
+    {
+      status: RESULT_STATUS.COMPILE_ERROR,
+      compile: {
+        status: RESULT_STATUS.COMPILE_ERROR,
+        stderr: multibyteStderr,
+        stdout: '',
+        durationMs: 10,
+        memoryPeakBytes: 1024,
+      },
+      executions: [],
+    },
+    cases
+  );
+  assert.equal(evalOut.verdict, VERDICT.COMPILE_ERROR);
+  assert.ok(Buffer.byteLength(evalOut.compile.compile_error, 'utf8') <= 8 * 1024);
+  assert.ok(!evalOut.compile.compile_error.includes('\uFFFD'));
+
+  // Sample vs hidden stdout/stderr stripping + overall byte budget cap
+  const bounded = evaluateExecutionResults(
+    {
+      status: RESULT_STATUS.RUNTIME_ERROR,
+      compile: null,
+      executions: [
+        { status: RESULT_STATUS.SUCCESS, stdout: 'ok', stderr: 'sample-warn', durationMs: 2, memoryPeakBytes: 1024 },
+        { status: RESULT_STATUS.RUNTIME_ERROR, stdout: 'secret-stdout', stderr: 'secret-stderr', durationMs: 2, memoryPeakBytes: 1024 },
+      ],
+    },
+    cases
+  );
+  assert.equal(bounded.results[0].stdout, undefined);
+  assert.equal(bounded.results[0].stderr, 'sample-warn');
+  assert.equal(bounded.results[1].stdout, undefined);
+  assert.equal(bounded.results[1].stderr, '');
+
+  // Tight maxResponseBytes dynamically bounds sample stderr within serialized budget
+  const tinyCap = evaluateExecutionResults(
+    {
+      status: RESULT_STATUS.SUCCESS,
+      compile: null,
+      executions: [
+        { status: RESULT_STATUS.SUCCESS, stdout: 'ok', stderr: 'X'.repeat(8000), durationMs: 2, memoryPeakBytes: 1024 },
+        { status: RESULT_STATUS.SUCCESS, stdout: 'ok', stderr: '', durationMs: 2, memoryPeakBytes: 1024 },
+      ],
+    },
+    cases,
+    { maxResponseBytes: 2500 }
+  );
+  assert.ok(Buffer.byteLength(JSON.stringify(tinyCap), 'utf8') <= 2500);
+});

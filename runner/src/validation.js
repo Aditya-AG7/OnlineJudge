@@ -8,6 +8,8 @@ const API_LIMITS = Object.freeze({
   MAX_TEST_CASES: 100,
   MAX_COMBINED_TEST_CASES_BYTES: 10 * 1024 * 1024, // 10 MiB
   MAX_HTTP_BODY_BYTES: 16 * 1024 * 1024, // 16 MiB
+  MAX_DIAGNOSTIC_FIELD_BYTES: 8 * 1024, // 8 KiB
+  MAX_EVAL_RESPONSE_BYTES: 4 * 1024 * 1024, // 4 MiB
   MAX_TIMEOUT_MS: 10000,
 });
 
@@ -206,10 +208,18 @@ function validateEvaluateRequest(body) {
       );
     }
 
+    if (tc.is_sample !== undefined && typeof tc.is_sample !== 'boolean') {
+      throw new RequestValidationError(
+        400,
+        `test_cases[${i}].is_sample must be a boolean`
+      );
+    }
+
     normalizedCases.push({
       id: tc.id,
       input: tc.input,
       expected_output: tc.expected_output,
+      is_sample: Boolean(tc.is_sample),
     });
   }
 

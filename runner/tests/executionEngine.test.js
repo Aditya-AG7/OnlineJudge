@@ -197,3 +197,111 @@ test('executeJob classifies infrastructure exceptions as InternalError and still
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('executeJob enforces definitive full-job deadline across phases and tracks workspace cleanup failure', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-engine-deadline-'));
+  let observedCleanupPendingStates = [];
+
+  try {
+    const deadlineRes = await executeJob(
+      {
+        jobId: 'engine-deadline-1',
+        language: 'python',
+        sourceCode: 'print(1)',
+        jobDeadlineMs: 80,
+        testCases: [
+          { id: 't1', stdin: '' },
+          { id: 't2', stdin: '' },
+        ],
+        onCleanupStateChange: (pending) => observedCleanupPendingStates.push(pending),
+        workspaceOptions: { jobsRoot: tmpRoot },
+      },
+      {
+        runSandboxedJob: async ({ abortSignal }) => {
+          await new Promise((resolve) => {
+            if (abortSignal.aborted) return resolve();
+            abortSignal.addEventListener('abort', resolve, { once: true });
+          });
+          return {
+            exitCode: null, signal: 'SIGKILL', stdout: '', stderr: '',
+            outputBytes: 0, outputLimitExceeded: false, timedOut: true, durationMs: 85,
+            cgroupTelemetry: { oomKilled: false, pidsLimitHit: false, memoryPeakBytes: 1024 },
+          };
+        },
+      }
+    );
+
+    assert.equal(deadlineRes.status, RESULT_STATUS.INTERNAL_ERROR);
+    assert.equal(deadlineRes.error.code, 'JOB_DEADLINE_EXCEEDED');
+    assert.equal(deadlineRes.cleanupFailed, false);
+    assert.deepEqual(observedCleanupPendingStates, [true, false]);
+
+    // Cleanup failure must set cleanupFailed=true rather than swallowing silently
+    const cleanupErrRes = await executeJob(
+      {
+        jobId: 'engine-cleanfail-1',
+        language: 'python',
+        sourceCode: 'print(1)',
+        testCases: [{ id: 't1', stdin: '' }],
+        workspaceOptions: { jobsRoot: tmpRoot },
+      },
+      {
+        runSandboxedJob: async () => ({
+          exitCode: 0, signal: null, stdout: '1\n', stderr: '',
+          outputBytes: 2, outputLimitExceeded: false, timedOut: false, durationMs: 5,
+          cgroupTelemetry: { oomKilled: false, pidsLimitHit: false, memoryPeakBytes: 1024 },
+        }),
+        cleanupJobWorkspace: async () => {
+          throw new Error('EBUSY: directory locked');
+        },
+      }
+    );
+    assert.equal(cleanupErrRes.cleanupFailed, true);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('executeJob discardOutputsAfterComparison preserves full lossless comparison before freeing stdout', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-engine-discard-'));
+  const bigPrefix = 'x'.repeat(250_000);
+
+  try {
+    const res = await executeJob(
+      {
+        jobId: 'engine-discard-1',
+        language: 'python',
+        sourceCode: 'print(1)',
+        discardOutputsAfterComparison: true,
+        testCases: [
+          { id: 't1', stdin: '', expected_output: `${bigPrefix}A`, is_sample: false },
+          { id: 't2', stdin: '', expected_output: `${bigPrefix}B`, is_sample: true },
+        ],
+        workspaceOptions: { jobsRoot: tmpRoot },
+      },
+      {
+        runSandboxedJob: async ({ jobId }) => ({
+          exitCode: 0,
+          signal: null,
+          // Differs only at the very end (>250 KB); must not be truncated before comparison!
+          stdout: jobId.endsWith('tc-0') ? `${bigPrefix}A\n` : `${bigPrefix}WRONG\n`,
+          stderr: 'S'.repeat(16_000),
+          outputBytes: 250_002,
+          outputLimitExceeded: false,
+          timedOut: false,
+          durationMs: 10,
+          cgroupTelemetry: { oomKilled: false, pidsLimitHit: false, memoryPeakBytes: 1024 },
+        }),
+      }
+    );
+
+    assert.equal(res.executions[0].precomputedStatus, 'Accepted');
+    assert.equal(res.executions[0].stdout, '');
+    assert.equal(res.executions[0].stderr, '');
+    assert.equal(res.executions[1].precomputedStatus, 'WrongAnswer');
+    assert.equal(res.executions[1].stdout, '');
+    assert.ok(Buffer.byteLength(res.executions[1].stderr, 'utf8') <= 8 * 1024);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

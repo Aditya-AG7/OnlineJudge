@@ -2,6 +2,8 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { getLanguageConfig } = require('./languages');
+const { getExecutionLimits, getCompileLimits } = require('./resourceLimits');
+const { normalizeOutput, truncateUtf8Bytes } = require('./output');
 const {
   createJobWorkspace,
   cleanupJobWorkspace,
@@ -11,6 +13,45 @@ const {
   DEFAULT_MAX_OUTPUT_BYTES,
   runSandboxedJob,
 } = require('./sandboxRunner');
+
+const MAX_JOB_DEADLINE_MS = 600_000;
+const DEFAULT_JOB_DEADLINE_MS = 180_000;
+const JOB_BASE_OVERHEAD_MS = 1_000;
+const JOB_PER_TEST_OVERHEAD_MS = 500;
+const MAX_DIAGNOSTIC_FIELD_BYTES = 8 * 1024;
+
+function getDefaultMaxJobDeadlineMs(raw = process.env.RUNNER_MAX_JOB_DEADLINE_MS) {
+  if (raw === undefined || raw === '') {
+    return DEFAULT_JOB_DEADLINE_MS;
+  }
+  const parsed = Number.parseInt(String(raw), 10);
+  if (!Number.isInteger(parsed) || parsed < 10_000 || parsed > MAX_JOB_DEADLINE_MS) {
+    return DEFAULT_JOB_DEADLINE_MS;
+  }
+  return parsed;
+}
+
+function computeRunnerJobDeadlineMs({
+  language,
+  testCaseCount = 1,
+  compileLimitsOverride = {},
+  executionLimitsOverride = {},
+}) {
+  const langConfig = getLanguageConfig(language);
+  const compileMs = langConfig.requiresCompile
+    ? getCompileLimits(compileLimitsOverride).deadlineMs
+    : 0;
+  const execMs = getExecutionLimits(language, executionLimitsOverride).deadlineMs;
+  const count = Math.max(1, Number.isInteger(testCaseCount) ? testCaseCount : 1);
+  return compileMs + count * execMs + JOB_BASE_OVERHEAD_MS + count * JOB_PER_TEST_OVERHEAD_MS;
+}
+
+function isCleanupFailureError(err) {
+  if (!err || typeof err.code !== 'string') {
+    return false;
+  }
+  return err.code === 'CGROUP_CLEANUP_TIMEOUT' || err.code === 'CGROUP_RMDIR_FAILED';
+}
 
 const RESULT_STATUS = Object.freeze({
   SUCCESS: 'Success',
@@ -151,6 +192,9 @@ async function executeJob(
     testCases = [],
     maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
     abortSignal = null,
+    jobDeadlineMs = null,
+    discardOutputsAfterComparison = false,
+    onCleanupStateChange = null,
     compileLimitsOverride = {},
     executionLimitsOverride = {},
     workspaceOptions = {},
@@ -176,153 +220,325 @@ async function executeJob(
   const runSandbox = deps.runSandboxedJob || runSandboxedJob;
   const accessFn = deps.accessFn || fs.access;
 
+  const maxAllowedJobDeadlineMs = getDefaultMaxJobDeadlineMs();
+  const computedDeadlineMs = computeRunnerJobDeadlineMs({
+    language,
+    testCaseCount: testCases.length,
+    compileLimitsOverride,
+    executionLimitsOverride,
+  });
+  const requestedDeadlineMs =
+    Number.isInteger(jobDeadlineMs) && jobDeadlineMs > 0
+      ? jobDeadlineMs
+      : computedDeadlineMs;
+  const effectiveJobDeadlineMs = Math.min(requestedDeadlineMs, maxAllowedJobDeadlineMs);
+
+  const jobAbortController = new AbortController();
+  let externalAborted = Boolean(abortSignal?.aborted);
+  let jobTimedOut = false;
+
+  const onExternalAbort = () => {
+    externalAborted = true;
+    jobAbortController.abort();
+  };
+  if (abortSignal) {
+    if (abortSignal.aborted) {
+      jobAbortController.abort();
+    } else {
+      abortSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const jobTimer = setTimeout(() => {
+    jobTimedOut = true;
+    jobAbortController.abort();
+  }, effectiveJobDeadlineMs);
+
   let workspaceCreated = false;
+  let cleanupFailed = false;
   let compileResult = null;
   const executions = [];
+  let resultToReturn = null;
 
   try {
-    const workspace = await createWorkspace(
-      jobId,
-      { [langConfig.sourceFilename]: sourceCode },
-      workspaceOptions
-    );
-    workspaceCreated = true;
-
-    if (langConfig.requiresCompile) {
-      const rawCompile = await runSandbox({
-        jobId: buildPhaseCgroupId(jobId, 'compile'),
+    if (jobAbortController.signal.aborted) {
+      resultToReturn = {
+        jobId,
         language,
-        phase: 'compile',
-        command: [...langConfig.compileCommand],
-        srcDir: workspace.srcDir,
-        buildDir: workspace.buildDir,
-        buildMode: 'rw',
-        maxOutputBytes,
-        abortSignal,
-        limitsOverride: compileLimitsOverride,
-        cgroupOptions,
-        seccompPolicyDir,
-        rootfsDir,
-        toolchainDir,
-        quiet,
-      });
-
-      const cleanExit =
-        rawCompile.exitCode === 0 &&
-        rawCompile.signal === null &&
-        !rawCompile.timedOut &&
-        !rawCompile.outputLimitExceeded &&
-        !rawCompile.cgroupTelemetry?.oomKilled;
-
-      const missingArtifact = cleanExit
-        ? await findMissingArtifact(
-            workspace.buildDir,
-            langConfig.expectedBuildArtifacts,
-            accessFn
-          )
-        : null;
-
-      compileResult = formatRunOutcome(
-        rawCompile,
-        classifyCompileResult(rawCompile, missingArtifact)
+        status: RESULT_STATUS.INTERNAL_ERROR,
+        compile: compileResult,
+        executions,
+        cleanupFailed: false,
+        error: jobTimedOut
+          ? { code: 'JOB_DEADLINE_EXCEEDED', message: 'Evaluation exceeded maximum runner job deadline' }
+          : { code: 'CLIENT_ABORTED', message: 'Request aborted' },
+      };
+    } else {
+      const workspace = await createWorkspace(
+        jobId,
+        { [langConfig.sourceFilename]: sourceCode },
+        workspaceOptions
       );
+      workspaceCreated = true;
 
-      if (compileResult.status !== RESULT_STATUS.SUCCESS) {
-        return {
+      if (langConfig.requiresCompile) {
+        const rawCompile = await runSandbox({
+          jobId: buildPhaseCgroupId(jobId, 'compile'),
+          language,
+          phase: 'compile',
+          command: [...langConfig.compileCommand],
+          srcDir: workspace.srcDir,
+          buildDir: workspace.buildDir,
+          buildMode: 'rw',
+          maxOutputBytes,
+          abortSignal: jobAbortController.signal,
+          limitsOverride: compileLimitsOverride,
+          cgroupOptions,
+          seccompPolicyDir,
+          rootfsDir,
+          toolchainDir,
+          quiet,
+        });
+
+        if (jobTimedOut) {
+          resultToReturn = {
+            jobId,
+            language,
+            status: RESULT_STATUS.INTERNAL_ERROR,
+            compile: compileResult,
+            executions,
+            cleanupFailed: false,
+            error: { code: 'JOB_DEADLINE_EXCEEDED', message: 'Evaluation exceeded maximum runner job deadline' },
+          };
+        } else if (externalAborted || jobAbortController.signal.aborted) {
+          resultToReturn = {
+            jobId,
+            language,
+            status: RESULT_STATUS.INTERNAL_ERROR,
+            compile: compileResult,
+            executions,
+            cleanupFailed: false,
+            error: { code: 'CLIENT_ABORTED', message: 'Request aborted' },
+          };
+        } else {
+          const cleanExit =
+            rawCompile.exitCode === 0 &&
+            rawCompile.signal === null &&
+            !rawCompile.timedOut &&
+            !rawCompile.outputLimitExceeded &&
+            !rawCompile.cgroupTelemetry?.oomKilled;
+
+          const missingArtifact = cleanExit
+            ? await findMissingArtifact(
+                workspace.buildDir,
+                langConfig.expectedBuildArtifacts,
+                accessFn
+              )
+            : null;
+
+          compileResult = formatRunOutcome(
+            rawCompile,
+            classifyCompileResult(rawCompile, missingArtifact)
+          );
+
+          if (compileResult.status !== RESULT_STATUS.SUCCESS) {
+            resultToReturn = {
+              jobId,
+              language,
+              status: compileResult.status,
+              compile: compileResult,
+              executions: [],
+              cleanupFailed: false,
+              error: compileResult.error,
+            };
+          }
+        }
+      }
+
+      if (!resultToReturn) {
+        for (let i = 0; i < testCases.length; i += 1) {
+          if (jobTimedOut) {
+            resultToReturn = {
+              jobId,
+              language,
+              status: RESULT_STATUS.INTERNAL_ERROR,
+              compile: compileResult,
+              executions,
+              cleanupFailed: false,
+              error: { code: 'JOB_DEADLINE_EXCEEDED', message: 'Evaluation exceeded maximum runner job deadline' },
+            };
+            break;
+          }
+          if (externalAborted || jobAbortController.signal.aborted) {
+            resultToReturn = {
+              jobId,
+              language,
+              status: RESULT_STATUS.INTERNAL_ERROR,
+              compile: compileResult,
+              executions,
+              cleanupFailed: false,
+              error: { code: 'CLIENT_ABORTED', message: 'Request aborted' },
+            };
+            break;
+          }
+          const tc = testCases[i] ?? {};
+          const tcId = tc.id !== undefined ? String(tc.id) : String(i);
+          const stdin = tc.stdin !== undefined && tc.stdin !== null ? tc.stdin : '';
+
+          const rawExec = await runSandbox({
+            jobId: buildPhaseCgroupId(jobId, `tc-${i}`),
+            language,
+            phase: 'execute',
+            command: [...langConfig.executeCommand],
+            srcDir: workspace.srcDir,
+            buildDir: workspace.buildDir,
+            buildMode: langConfig.executeBuildMode,
+            stdin,
+            maxOutputBytes,
+            abortSignal: jobAbortController.signal,
+            limitsOverride: executionLimitsOverride,
+            cgroupOptions,
+            seccompPolicyDir,
+            rootfsDir,
+            toolchainDir,
+            quiet,
+          });
+
+          if (jobTimedOut) {
+            resultToReturn = {
+              jobId,
+              language,
+              status: RESULT_STATUS.INTERNAL_ERROR,
+              compile: compileResult,
+              executions,
+              cleanupFailed: false,
+              error: { code: 'JOB_DEADLINE_EXCEEDED', message: 'Evaluation exceeded maximum runner job deadline' },
+            };
+            break;
+          }
+          if (externalAborted || jobAbortController.signal.aborted) {
+            resultToReturn = {
+              jobId,
+              language,
+              status: RESULT_STATUS.INTERNAL_ERROR,
+              compile: compileResult,
+              executions,
+              cleanupFailed: false,
+              error: { code: 'CLIENT_ABORTED', message: 'Request aborted' },
+            };
+            break;
+          }
+
+          const outcome = formatRunOutcome(rawExec, classifyExecutionResult(rawExec));
+
+          if (discardOutputsAfterComparison) {
+            // Perform lossless full-output comparison immediately, then discard large buffers
+            let precomputedStatus = outcome.status;
+            if (outcome.status === RESULT_STATUS.SUCCESS && typeof tc.expected_output === 'string') {
+              const actualNorm = normalizeOutput(outcome.stdout);
+              const expectedNorm = normalizeOutput(tc.expected_output);
+              precomputedStatus = actualNorm === expectedNorm ? 'Accepted' : 'WrongAnswer';
+            }
+            outcome.precomputedStatus = precomputedStatus;
+            outcome.stdout = '';
+            outcome.stderr = tc.is_sample
+              ? truncateUtf8Bytes(outcome.stderr || '', MAX_DIAGNOSTIC_FIELD_BYTES)
+              : '';
+          }
+
+          executions.push({
+            index: i,
+            id: tcId,
+            ...outcome,
+          });
+        }
+      }
+
+      if (!resultToReturn) {
+        const internalErrExec = executions.find(
+          (e) => e.status === RESULT_STATUS.INTERNAL_ERROR
+        );
+        const firstFailedExec = executions.find(
+          (e) => e.status !== RESULT_STATUS.SUCCESS
+        );
+        const overallStatus = internalErrExec
+          ? RESULT_STATUS.INTERNAL_ERROR
+          : firstFailedExec
+            ? firstFailedExec.status
+            : RESULT_STATUS.SUCCESS;
+
+        resultToReturn = {
           jobId,
           language,
-          status: compileResult.status,
+          status: overallStatus,
           compile: compileResult,
-          executions: [],
-          error: compileResult.error,
+          executions,
+          cleanupFailed: false,
+          error: internalErrExec ? internalErrExec.error : null,
         };
       }
     }
-
-    for (let i = 0; i < testCases.length; i += 1) {
-      if (abortSignal?.aborted) {
-        return {
+  } catch (err) {
+    if (isCleanupFailureError(err)) {
+      cleanupFailed = true;
+    }
+    resultToReturn = jobTimedOut
+      ? {
           jobId,
           language,
           status: RESULT_STATUS.INTERNAL_ERROR,
           compile: compileResult,
           executions,
-          error: { code: 'CLIENT_ABORTED', message: 'Request aborted' },
+          cleanupFailed,
+          error: {
+            code: 'JOB_DEADLINE_EXCEEDED',
+            message: 'Evaluation exceeded maximum runner job deadline',
+          },
+        }
+      : {
+          jobId,
+          language,
+          status: RESULT_STATUS.INTERNAL_ERROR,
+          compile: compileResult,
+          executions,
+          cleanupFailed,
+          error: {
+            code: err.code || 'INTERNAL_ERROR',
+            message: err.message || 'Unexpected execution engine error',
+          },
         };
-      }
-      const tc = testCases[i] ?? {};
-      const tcId = tc.id !== undefined ? String(tc.id) : String(i);
-      const stdin = tc.stdin !== undefined && tc.stdin !== null ? tc.stdin : '';
-
-      const rawExec = await runSandbox({
-        jobId: buildPhaseCgroupId(jobId, `tc-${i}`),
-        language,
-        phase: 'execute',
-        command: [...langConfig.executeCommand],
-        srcDir: workspace.srcDir,
-        buildDir: workspace.buildDir,
-        buildMode: langConfig.executeBuildMode,
-        stdin,
-        maxOutputBytes,
-        abortSignal,
-        limitsOverride: executionLimitsOverride,
-        cgroupOptions,
-        seccompPolicyDir,
-        rootfsDir,
-        toolchainDir,
-        quiet,
-      });
-
-      const outcome = formatRunOutcome(rawExec, classifyExecutionResult(rawExec));
-      executions.push({
-        index: i,
-        id: tcId,
-        ...outcome,
-      });
-    }
-
-    const internalErrExec = executions.find(
-      (e) => e.status === RESULT_STATUS.INTERNAL_ERROR
-    );
-    const firstFailedExec = executions.find(
-      (e) => e.status !== RESULT_STATUS.SUCCESS
-    );
-    const overallStatus = internalErrExec
-      ? RESULT_STATUS.INTERNAL_ERROR
-      : firstFailedExec
-        ? firstFailedExec.status
-        : RESULT_STATUS.SUCCESS;
-
-    return {
-      jobId,
-      language,
-      status: overallStatus,
-      compile: compileResult,
-      executions,
-      error: internalErrExec ? internalErrExec.error : null,
-    };
-  } catch (err) {
-    return {
-      jobId,
-      language,
-      status: RESULT_STATUS.INTERNAL_ERROR,
-      compile: compileResult,
-      executions,
-      error: {
-        code: err.code || 'INTERNAL_ERROR',
-        message: err.message || 'Unexpected execution engine error',
-      },
-    };
   } finally {
+    clearTimeout(jobTimer);
+    if (abortSignal) {
+      abortSignal.removeEventListener('abort', onExternalAbort);
+    }
     if (workspaceCreated) {
-      await cleanupWorkspace(jobId, workspaceOptions).catch(() => {});
+      onCleanupStateChange?.(true);
+      try {
+        await cleanupWorkspace(jobId, workspaceOptions);
+      } catch {
+        cleanupFailed = true;
+      } finally {
+        onCleanupStateChange?.(false);
+      }
     }
   }
+
+  if (cleanupFailed && resultToReturn) {
+    resultToReturn.cleanupFailed = true;
+    resultToReturn.status = RESULT_STATUS.INTERNAL_ERROR;
+  }
+
+  return resultToReturn;
 }
 
 module.exports = {
   RESULT_STATUS,
   DEFAULT_MAX_OUTPUT_BYTES,
+  DEFAULT_JOB_DEADLINE_MS,
+  MAX_JOB_DEADLINE_MS,
+  getDefaultMaxJobDeadlineMs,
+  computeRunnerJobDeadlineMs,
   buildPhaseCgroupId,
   isNsjailInternalFailure,
   classifyCompileResult,

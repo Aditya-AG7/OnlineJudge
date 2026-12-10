@@ -3,11 +3,17 @@ const { requireAuth } = require('../middleware/auth');
 const { runCode } = require('../controllers/compileController');
 const { DEFAULT_BODY_LIMITS } = require('../config/env');
 
-function createCompileRoutes(bodyLimit = DEFAULT_BODY_LIMITS.execution) {
+function createCompileRoutes(
+  runLimiter,
+  bodyLimit = DEFAULT_BODY_LIMITS.execution,
+  runHandler = runCode
+) {
   const router = express.Router();
+  const limitMiddleware = runLimiter ? [runLimiter] : [];
   const jsonParser = express.json({ limit: bodyLimit });
 
-  router.post('/run', requireAuth, jsonParser, runCode);
+  // Authentication and user-scoped rate limiting execute before JSON body parsing
+  router.post('/run', requireAuth, ...limitMiddleware, jsonParser, runHandler);
 
   return router;
 }

@@ -1,185 +1,370 @@
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
 const mongoose = require('mongoose');
 
 const Submission = require('../models/Submission');
 const SubmissionResult = require('../models/SubmissionResult');
 const Problem = require('../models/Problem');
 const TestCase = require('../models/TestCase');
-const languages = require('../config/languages');
-const { compileCommand, runCommand } = require('../utils/compiler');
+const { getSupportedLanguageConfig } = require('../config/languages');
+const { AdmissionError } = require('../services/executionAdmission');
+const {
+  RunnerClientError,
+  RUNNER_MAX_HTTP_BODY_BYTES,
+  computeEvaluationBudget,
+} = require('../services/runnerClient');
 
-// POST /submissions
-async function createSubmission(req, res) {
-  const tmpDir = path.join(__dirname, '../tmp');
-  if (!fs.existsSync(tmpDir)) {
-    fs.mkdirSync(tmpDir, { recursive: true });
+const MAX_SOURCE_CODE_CHARS = 100_000;
+const MAX_SOURCE_CODE_BYTES = 256 * 1024;
+const MAX_TEST_CASES = 100;
+const MAX_SINGLE_TESTCASE_BYTES = 2 * 1024 * 1024;
+const MAX_COMBINED_TESTCASES_BYTES = 10 * 1024 * 1024;
+
+function mapSubmissionVerdict(runnerVerdict) {
+  switch (runnerVerdict) {
+    case 'Accepted':
+      return { status: 'Accepted', verdictDetail: 'Accepted' };
+    case 'WrongAnswer':
+      return { status: 'WrongAnswer', verdictDetail: 'WrongAnswer' };
+    case 'TimeLimitExceeded':
+      return { status: 'TimeLimitExceeded', verdictDetail: 'TimeLimitExceeded' };
+    case 'CompileError':
+    case 'CompilationTimeout':
+    case 'CompilationResourceLimitExceeded':
+      return { status: 'CompileError', verdictDetail: runnerVerdict };
+    case 'MemoryLimitExceeded':
+    case 'OutputLimitExceeded':
+    case 'RuntimeError':
+      // Submission schema enum currently has RuntimeError (not MemoryLimitExceeded/OutputLimitExceeded).
+      return { status: 'RuntimeError', verdictDetail: runnerVerdict };
+    default:
+      return null;
   }
+}
 
-  const fileId = crypto.randomUUID();
-  const jobDir = path.join(tmpDir, fileId);
-  fs.mkdirSync(jobDir, { recursive: true });
+function mapTestCaseVerdict(runnerStatus) {
+  switch (runnerStatus) {
+    case 'Accepted':
+      return 'Passed';
+    case 'WrongAnswer':
+      return 'Failed';
+    case 'TimeLimitExceeded':
+      return 'TimeLimitExceeded';
+    case 'MemoryLimitExceeded':
+    case 'OutputLimitExceeded':
+    case 'RuntimeError':
+      return 'RuntimeError';
+    default:
+      return 'RuntimeError';
+  }
+}
 
-  try {
+function createSubmissionController({
+  runnerClient = null,
+  admission = null,
+  executionEnabled = true,
+  maxEvalTimeoutMs = 180_000,
+} = {}) {
+  return async function createSubmission(req, res) {
+    if (!executionEnabled || !runnerClient || !admission) {
+      return res.status(503).json({
+        error: 'Code evaluation service is currently unavailable.',
+      });
+    }
+
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({ error: 'Invalid request body' });
+    }
+
     const problemId = req.body.problem_id || req.body.problem;
     const { source_code } = req.body;
     const language = req.body.language || 'cpp';
 
-    if (!problemId || !source_code || typeof source_code !== 'string' || !source_code.trim()) {
+    if (!problemId || typeof problemId !== 'string' || !source_code || typeof source_code !== 'string' || !source_code.trim()) {
       return res.status(400).json({ error: 'problem_id and source_code are required' });
     }
 
-    if (source_code.length > 100000) {
-      return res.status(400).json({ error: 'Source code exceeds maximum allowed length of 100,000 characters' });
+    if (source_code.length > MAX_SOURCE_CODE_CHARS) {
+      return res.status(400).json({
+        error: 'Source code exceeds maximum allowed length of 100,000 characters',
+      });
     }
 
-    if (!languages[language]) {
-      return res.status(400).json({ error: `Unsupported language: ${language}` });
+    if (Buffer.byteLength(source_code, 'utf8') > MAX_SOURCE_CODE_BYTES) {
+      return res.status(413).json({
+        error: 'Source code exceeds maximum allowed size of 256 KiB',
+      });
     }
 
-    const langConfig = languages[language];
+    const langConfig = getSupportedLanguageConfig(language);
+    if (!langConfig) {
+      return res.status(400).json({ error: `Unsupported language: ${String(language)}` });
+    }
 
     if (!mongoose.Types.ObjectId.isValid(problemId)) {
       return res.status(400).json({ error: 'Invalid problem ID' });
     }
 
-    const problem = await Problem.findOne({ _id: problemId, is_deleted: false });
-    if (!problem) {
-      return res.status(404).json({ error: 'Problem not found' });
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    };
+    if (typeof res.on === 'function') {
+      res.on('close', onClose);
     }
 
-    const testCases = await TestCase.find({ problem: problemId }).sort({ createdAt: 1, _id: 1 });
+    let lease = null;
+    let uncertainCompletion = false;
+    let dispatchedRequestId = null;
 
-    const fileName = langConfig.fixedFilename || `${fileId}${langConfig.extension}`;
-    const sourceFile = path.join(jobDir, fileName);
-    const outFile = path.join(jobDir, `${fileId}.out`);
+    try {
+      const problem = await Problem.findOne({ _id: problemId, is_deleted: false });
+      if (!problem) {
+        return res.status(404).json({ error: 'Problem not found' });
+      }
 
-    // 1. Write source code to temporary file in job directory
-    fs.writeFileSync(sourceFile, source_code, 'utf8');
+      const testCases = await TestCase.find({ problem: problemId }).sort({ createdAt: 1, _id: 1 });
+      if (!Array.isArray(testCases) || testCases.length === 0) {
+        return res.status(400).json({ error: 'Cannot submit to a problem with no test cases' });
+      }
 
-    // 2. Pre-flight Compilation / Syntax Check stage for ALL languages
-    if (langConfig.compile) {
-      const compileArg = langConfig.fixedFilename ? jobDir : outFile;
-      const compileCmdStr = langConfig.compile(sourceFile, compileArg);
+      if (testCases.length > MAX_TEST_CASES) {
+        return res.status(400).json({
+          error: `Problem exceeds maximum supported test case count of ${MAX_TEST_CASES}`,
+        });
+      }
 
-      const compileRes = await compileCommand(compileCmdStr, jobDir);
-      if (!compileRes.success) {
+      const tcById = new Map();
+      const runnerTestCases = [];
+      let combinedTestCaseBytes = 0;
+
+      for (const tc of testCases) {
+        if (typeof tc.input !== 'string' || typeof tc.output !== 'string') {
+          return res.status(400).json({
+            error: 'Problem test case configuration is invalid',
+          });
+        }
+        const inputBytes = Buffer.byteLength(tc.input, 'utf8');
+        const outputBytes = Buffer.byteLength(tc.output, 'utf8');
+        if (inputBytes > MAX_SINGLE_TESTCASE_BYTES || outputBytes > MAX_SINGLE_TESTCASE_BYTES) {
+          return res.status(400).json({
+            error: 'Problem test case exceeds maximum runner input/output size of 2 MiB',
+          });
+        }
+        combinedTestCaseBytes += inputBytes + outputBytes;
+        if (combinedTestCaseBytes > MAX_COMBINED_TESTCASES_BYTES) {
+          return res.status(400).json({
+            error: 'Problem combined test cases exceed maximum runner size of 10 MiB',
+          });
+        }
+
+        const id = String(tc._id);
+        tcById.set(id, tc);
+        runnerTestCases.push({
+          id,
+          input: tc.input,
+          expected_output: tc.output,
+          // Sample visibility strictly derived from trusted database record
+          is_sample: Boolean(tc.is_sample),
+        });
+      }
+
+      const baseTimeLimit = Number.isInteger(problem.time_limit_ms) && problem.time_limit_ms > 0
+        ? problem.time_limit_ms
+        : 2000;
+      const perTestTimeoutMs = Math.min(
+        baseTimeLimit + (langConfig.timeoutOffsetMs || 0),
+        langConfig.maxTimeoutMs
+      );
+      const limits = {
+        timeout_ms: perTestTimeoutMs,
+      };
+      if (Number.isInteger(problem.memory_limit_kb) && problem.memory_limit_kb > 0) {
+        limits.memory_limit_kb = problem.memory_limit_kb;
+      }
+
+      const budget = computeEvaluationBudget({
+        language,
+        testCaseCount: runnerTestCases.length,
+        perTestTimeoutMs,
+        maxEvalTimeoutMs,
+      });
+      if (!budget.withinBudget) {
+        return res.status(400).json({
+          error: 'Problem evaluation configuration exceeds the supported execution budget',
+        });
+      }
+
+      const evalPayload = {
+        language: langConfig.runnerLanguage,
+        source_code,
+        test_cases: runnerTestCases,
+        limits,
+      };
+      const serializedBody = JSON.stringify(evalPayload);
+      if (Buffer.byteLength(serializedBody, 'utf8') > RUNNER_MAX_HTTP_BODY_BYTES) {
+        return res.status(400).json({
+          error: 'Problem evaluation payload exceeds runner HTTP body size limit',
+        });
+      }
+
+      lease = await admission.acquireExecution({
+        userId: req.user?.id,
+        abortSignal: abortController.signal,
+      });
+
+      const evalRes = await runnerClient.evaluate(
+        evalPayload,
+        {
+          timeoutMs: budget.requiredHttpDeadlineMs,
+          abortSignal: abortController.signal,
+          serializedBody,
+          onDispatch: (id) => {
+            dispatchedRequestId = id;
+          },
+        }
+      );
+
+      if (res.writableEnded || abortController.signal.aborted) {
+        uncertainCompletion = true;
+        return undefined;
+      }
+
+      // Release admission slot as soon as runner response has been safely received
+      lease.release({ uncertainCompletion: false, requestId: dispatchedRequestId });
+      lease = null;
+
+      const mappedVerdict = mapSubmissionVerdict(evalRes.verdict);
+      if (!mappedVerdict) {
+        return res.status(503).json({
+          error: 'Code evaluation service is temporarily unavailable. Please try again shortly.',
+        });
+      }
+
+      if (mappedVerdict.status === 'CompileError') {
+        const compileTime = evalRes.compile?.execution_time_ms ?? 0;
         const submission = await Submission.create({
           user: req.user.id,
           problem: problemId,
           source_code,
           language,
           status: 'CompileError',
-          exec_time_ms: 0,
+          exec_time_ms: Math.round(compileTime),
         });
 
+        const baseObj = submission.toObject ? submission.toObject() : submission;
         return res.status(201).json({
-          ...submission.toObject(),
+          ...baseObj,
+          total_test_cases: testCases.length,
+          compile_error: evalRes.compile?.compile_error || 'Compilation failed',
           results: [],
         });
       }
-    }
 
-    // 3. Create initial Submission record
-    const submission = await Submission.create({
-      user: req.user.id,
-      problem: problemId,
-      source_code,
-      language,
-      status: 'Pending',
-    });
-
-    const results = [];
-    let firstFailureVerdict = null;
-    let maxExecTime = 0;
-
-    const isCompiledExecutable = ['cpp', 'c'].includes(language);
-    const runArg = langConfig.fixedFilename
-      ? jobDir
-      : (isCompiledExecutable ? outFile : sourceFile);
-    const runCmdStr = langConfig.run(runArg);
-    const tcTimeoutMs = (problem.time_limit_ms || 2000) + (langConfig.timeoutOffsetMs || 0);
-
-    // 4. Run process against test cases sequentially (early exit on first failure)
-    for (const tc of testCases) {
-      const start = Date.now();
-      const execRes = await runCommand(runCmdStr, tc.input || '', tcTimeoutMs, jobDir);
-      const execTime = Date.now() - start;
-
-      if (execTime > maxExecTime) {
-        maxExecTime = execTime;
-      }
-
-      let verdict;
-      if (execRes.status === 'TimeLimitExceeded') {
-        verdict = 'TimeLimitExceeded';
-      } else if (execRes.status === 'RuntimeError') {
-        verdict = 'RuntimeError';
-      } else {
-        // Trim trailing whitespace and newlines before comparing
-        const actualOutput = (execRes.output || '').replace(/\s+$/, '');
-        const expectedOutput = (tc.output || '').replace(/\s+$/, '');
-
-        if (actualOutput === expectedOutput) {
-          verdict = 'Passed';
-        } else {
-          verdict = 'Failed';
+      let maxExecTime = 0;
+      for (const r of evalRes.results) {
+        if (r.execution_time_ms > maxExecTime) {
+          maxExecTime = r.execution_time_ms;
         }
       }
 
-      const resultDoc = await SubmissionResult.create({
-        submission: submission._id,
-        testcase: tc._id,
-        verdict,
-        stderr: execRes.stderr || '',
-        exec_time_ms: execTime,
+      const submission = await Submission.create({
+        user: req.user.id,
+        problem: problemId,
+        source_code,
+        language,
+        status: mappedVerdict.status,
+        exec_time_ms: Math.round(maxExecTime),
       });
 
-      results.push(resultDoc);
+      const persistedResults = [];
+      for (const r of evalRes.results) {
+        const tc = tcById.get(r.id);
+        if (!tc) {
+          continue;
+        }
+        const verdict = mapTestCaseVerdict(r.status);
+        // Never persist or expose hidden test case stdout/stderr
+        const safeStderr = tc.is_sample ? (r.stderr || '') : '';
 
-      if (verdict !== 'Passed') {
-        firstFailureVerdict = verdict;
-        break;
+        const resultDoc = await SubmissionResult.create({
+          submission: submission._id,
+          testcase: tc._id,
+          verdict,
+          stderr: safeStderr,
+          exec_time_ms: Math.round(r.execution_time_ms),
+        });
+
+        const docObj = resultDoc.toObject ? resultDoc.toObject() : { ...resultDoc };
+        persistedResults.push({
+          _id: docObj._id,
+          submission: docObj.submission,
+          testcase: tc.is_sample
+            ? {
+                _id: tc._id,
+                input: tc.input,
+                output: tc.output,
+                is_sample: true,
+              }
+            : {
+                _id: tc._id,
+                is_sample: false,
+              },
+          verdict: docObj.verdict,
+          stderr: safeStderr,
+          exec_time_ms: docObj.exec_time_ms,
+        });
+      }
+
+      const baseObj = submission.toObject ? submission.toObject() : submission;
+      return res.status(201).json({
+        ...baseObj,
+        verdict_detail: mappedVerdict.verdictDetail,
+        total_test_cases: testCases.length,
+        results: persistedResults,
+      });
+    } catch (err) {
+      if (err instanceof RunnerClientError) {
+        uncertainCompletion = err.uncertainCompletion;
+        dispatchedRequestId = err.requestId || dispatchedRequestId;
+        if (res.writableEnded || abortController.signal.aborted) {
+          return undefined;
+        }
+        return res.status(err.statusCode).json({ error: err.message });
+      }
+
+      if (err instanceof AdmissionError) {
+        if (res.writableEnded || abortController.signal.aborted) {
+          return undefined;
+        }
+        if (err.retryAfterSeconds) {
+          res.set?.('Retry-After', String(err.retryAfterSeconds));
+        }
+        return res.status(err.statusCode).json({ error: err.message });
+      }
+
+      if (res.writableEnded || abortController.signal.aborted) {
+        uncertainCompletion = Boolean(lease && dispatchedRequestId);
+        return undefined;
+      }
+
+      console.error('createSubmission error:', err ? err.message || err : 'Unknown error');
+      const message = process.env.NODE_ENV === 'production'
+        ? 'Something went wrong creating submission'
+        : (err.message || 'Something went wrong creating submission');
+      return res.status(500).json({ error: message });
+    } finally {
+      if (typeof res.off === 'function') {
+        res.off('close', onClose);
+      }
+      if (lease) {
+        lease.release({ uncertainCompletion, requestId: dispatchedRequestId });
       }
     }
-
-    // 5. Determine overall Submission status
-    let overallStatus = 'Accepted';
-    if (firstFailureVerdict) {
-      if (firstFailureVerdict === 'Failed') {
-        overallStatus = 'WrongAnswer';
-      } else if (firstFailureVerdict === 'TimeLimitExceeded') {
-        overallStatus = 'TimeLimitExceeded';
-      } else if (firstFailureVerdict === 'RuntimeError') {
-        overallStatus = 'RuntimeError';
-      }
-    }
-
-    submission.status = overallStatus;
-    submission.exec_time_ms = maxExecTime;
-    await submission.save();
-
-    return res.status(201).json({
-      ...submission.toObject(),
-      total_test_cases: testCases.length,
-      results,
-    });
-  } catch (err) {
-    console.error('createSubmission error:', err);
-    const message = process.env.NODE_ENV === 'production'
-      ? 'Something went wrong creating submission'
-      : (err.message || 'Something went wrong creating submission');
-    return res.status(500).json({ error: message });
-  } finally {
-    // Clean up temporary job directory
-    if (fs.existsSync(jobDir)) {
-      try {
-        fs.rmSync(jobDir, { recursive: true, force: true });
-      } catch (e) {}
-    }
-  }
+  };
 }
+
+const createSubmission = createSubmissionController({ executionEnabled: false });
 
 // GET /submissions/:id
 async function getSubmissionById(req, res) {
@@ -219,12 +404,15 @@ async function getSubmissionById(req, res) {
             is_sample: true,
           };
         } else {
-          // Never expose hidden test case input/output
+          // Never expose hidden test case input/output or stderr
+          obj.stderr = '';
           obj.testcase = {
             _id: obj.testcase._id,
             is_sample: false,
           };
         }
+      } else {
+        obj.stderr = '';
       }
       return obj;
     });
@@ -280,6 +468,12 @@ async function getSubmissions(req, res) {
 }
 
 module.exports = {
+  MAX_SOURCE_CODE_CHARS,
+  MAX_SOURCE_CODE_BYTES,
+  MAX_TEST_CASES,
+  mapSubmissionVerdict,
+  mapTestCaseVerdict,
+  createSubmissionController,
   createSubmission,
   getSubmissionById,
   getSubmissions,

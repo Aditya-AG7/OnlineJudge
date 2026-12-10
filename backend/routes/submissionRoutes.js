@@ -7,13 +7,23 @@ const {
 } = require('../controllers/submissionController');
 const { DEFAULT_BODY_LIMITS } = require('../config/env');
 
-function createSubmissionRoutes(bodyLimit = DEFAULT_BODY_LIMITS.execution) {
+function createSubmissionRoutes(
+  submitLimiter,
+  bodyLimit = DEFAULT_BODY_LIMITS.execution,
+  handlers = {}
+) {
   const router = express.Router();
+  const limitMiddleware = submitLimiter ? [submitLimiter] : [];
   const jsonParser = express.json({ limit: bodyLimit });
 
-  router.post('/submissions', requireAuth, jsonParser, createSubmission);
-  router.get('/submissions/:id', requireAuth, getSubmissionById);
-  router.get('/submissions', requireAuth, getSubmissions);
+  const createHandler = handlers.createSubmission || createSubmission;
+  const getByIdHandler = handlers.getSubmissionById || getSubmissionById;
+  const getListHandler = handlers.getSubmissions || getSubmissions;
+
+  // Authentication and user-scoped rate limiting execute before JSON body parsing
+  router.post('/submissions', requireAuth, ...limitMiddleware, jsonParser, createHandler);
+  router.get('/submissions/:id', requireAuth, getByIdHandler);
+  router.get('/submissions', requireAuth, getListHandler);
 
   return router;
 }

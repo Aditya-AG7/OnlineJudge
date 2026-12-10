@@ -1,51 +1,71 @@
-const pyCmd = process.platform === 'win32' ? 'python' : 'python3';
-
-module.exports = {
-  cpp: {
+const LANGUAGES = Object.freeze({
+  cpp: Object.freeze({
     name: 'C++',
     extension: '.cpp',
-    compile: (filepath, outPath) => `g++ ${filepath} -o ${outPath}`,
-    run: (outPath) => outPath,
+    runnerLanguage: 'cpp',
+    requiresCompile: true,
     timeoutOffsetMs: 0,
-  },
-  c: {
+    maxTimeoutMs: 5000,
+    compileTimeoutMs: 15000,
+  }),
+  c: Object.freeze({
     name: 'C',
     extension: '.c',
-    compile: (filepath, outPath) => `gcc ${filepath} -o ${outPath}`,
-    run: (outPath) => outPath,
+    runnerLanguage: 'c',
+    requiresCompile: true,
     timeoutOffsetMs: 0,
-  },
-  java: {
+    maxTimeoutMs: 5000,
+    compileTimeoutMs: 15000,
+  }),
+  java: Object.freeze({
     name: 'Java',
     extension: '.java',
-    compile: (filepath, dir) => `javac ${filepath} -d ${dir}`,
-    run: (dir) => `java -cp ${dir} Main`,
+    runnerLanguage: 'java',
+    requiresCompile: true,
     fixedFilename: 'Main.java',
     // JVM cold-start (classloading + JIT warmup) adds 150-400ms before user code begins.
-    // We add a +1000ms offset allowance to Java timeouts so JVM startup doesn't cause false TLEs.
+    // Add +1000ms offset up to runner's 10,000ms Java ceiling so JVM startup doesn't cause false TLEs.
     timeoutOffsetMs: 1000,
-  },
-  python: {
+    maxTimeoutMs: 10000,
+    compileTimeoutMs: 15000,
+  }),
+  python: Object.freeze({
     name: 'Python',
     extension: '.py',
-    // Pre-flight syntax check via py_compile before running any test cases
-    compile: (filepath) => `${pyCmd} -m py_compile ${filepath}`,
-    run: (filepath) => `${pyCmd} ${filepath}`,
+    runnerLanguage: 'python',
+    requiresCompile: false,
     timeoutOffsetMs: 0,
-  },
-  js: {
+    maxTimeoutMs: 5000,
+    compileTimeoutMs: 0,
+  }),
+  js: Object.freeze({
     name: 'JavaScript',
     extension: '.js',
-    // Pre-flight syntax check via node --check before running any test cases
-    compile: (filepath) => `node --check ${filepath}`,
-    run: (filepath) => `node ${filepath}`,
+    runnerLanguage: 'javascript',
+    requiresCompile: false,
     timeoutOffsetMs: 0,
-  },
-  javascript: {
+    maxTimeoutMs: 5000,
+    compileTimeoutMs: 0,
+  }),
+  javascript: Object.freeze({
     name: 'JavaScript',
     extension: '.js',
-    compile: (filepath) => `node --check ${filepath}`,
-    run: (filepath) => `node ${filepath}`,
+    runnerLanguage: 'javascript',
+    requiresCompile: false,
     timeoutOffsetMs: 0,
-  },
+    maxTimeoutMs: 5000,
+    compileTimeoutMs: 0,
+  }),
+});
+
+function getSupportedLanguageConfig(language) {
+  if (typeof language !== 'string' || !Object.hasOwn(LANGUAGES, language)) {
+    return null;
+  }
+  return LANGUAGES[language];
+}
+
+module.exports = {
+  LANGUAGES,
+  getSupportedLanguageConfig,
 };

@@ -5,6 +5,13 @@ services:
       - "5000:5000"
     env_file:
       - ./backend/.env
+    environment:
+      - EXECUTION_ENABLED=${EXECUTION_ENABLED:-true}
+      - RUNNER_BASE_URL=http://runner:8080
+      - RUNNER_API_SECRET=${RUNNER_API_SECRET:-}
+      - RUNNER_MAX_CONCURRENT_JOBS=${RUNNER_MAX_CONCURRENT_JOBS:-1}
+    depends_on:
+      - runner
     volumes:
       - ./backend:/app
       - /app/node_modules
@@ -19,7 +26,7 @@ services:
       - PORT=8080
       - CGROUP_PROFILE=local
       - RUNNER_API_SECRET=${RUNNER_API_SECRET:-}
-      - RUNNER_MAX_CONCURRENT_JOBS=${RUNNER_MAX_CONCURRENT_JOBS:-2}
+      - RUNNER_MAX_CONCURRENT_JOBS=${RUNNER_MAX_CONCURRENT_JOBS:-1}
     expose:
       - "8080"
     cap_add:

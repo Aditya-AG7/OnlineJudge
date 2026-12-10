@@ -5,12 +5,16 @@ require('dotenv').config();
 const { loadAndValidateConfig, normalizeOrigin } = require('./config/env');
 const { connectDB, closeDB, isDBConnected } = require('./config/db');
 const { createRateLimiters } = require('./middleware/rateLimiters');
+const { createRunnerClient } = require('./services/runnerClient');
+const { createExecutionAdmission } = require('./services/executionAdmission');
 const { createAuthRoutes } = require('./routes/authRoutes');
 const { createProblemRoutes } = require('./routes/problemRoutes');
 const { createCompileRoutes } = require('./routes/compileRoutes');
 const { createSubmissionRoutes } = require('./routes/submissionRoutes');
 const { createFormatRoutes } = require('./routes/formatRoutes');
 const { createAiRoutes } = require('./routes/aiRoutes');
+const { createCompileController } = require('./controllers/compileController');
+const { createSubmissionController } = require('./controllers/submissionController');
 const { createFormatController } = require('./controllers/formatController');
 const { requireAuth, requireRole } = require('./middleware/auth');
 const { getAllUsers, updateUserRole } = require('./controllers/adminController');
@@ -36,16 +40,47 @@ function createCorsOptions(allowedOrigins) {
 }
 
 function createApp(options = {}) {
-  const config = options.config || loadAndValidateConfig(process.env, { requireMongoUri: false });
+  const config = options.config || loadAndValidateConfig(process.env, {
+    requireMongoUri: false,
+    requireRunnerConfig: false,
+  });
   const checkDbConnected = options.isDBConnected || isDBConnected;
   const rateLimiters = options.rateLimiters || createRateLimiters(config.rateLimits);
+
+  const runnerClient = options.runnerClient || createRunnerClient({
+    baseUrl: config.runnerConfig.baseUrl,
+    apiSecret: config.runnerConfig.apiSecret,
+  });
+
+  const admission = options.executionAdmission || createExecutionAdmission({
+    maxConcurrentJobs: config.runnerConfig.maxConcurrentJobs,
+    maxQueueSize: config.runnerConfig.maxQueueSize,
+    queueTimeoutMs: config.runnerConfig.queueTimeoutMs,
+    maxPerUserOutstanding: config.runnerConfig.maxPerUserOutstanding,
+    checkRunnerStatus: ({ requestId } = {}) => runnerClient.getStatus({ requestId }),
+  });
+
   const formatHandler = options.formatHandler || createFormatController({
-    maxConcurrentJobs: config.formatConfig.maxConcurrentJobs,
+    limiter: admission.createFormatLimiterAdapter(),
     timeoutMs: config.formatConfig.timeoutMs,
     maxOutputBytes: config.formatConfig.maxOutputBytes,
     workerMaxOldSpaceMb: config.formatConfig.workerMaxOldSpaceMb,
     enableNative: config.formatConfig.enableNative,
     enablePython: config.formatConfig.enablePython,
+  });
+
+  const compileHandler = options.compileHandler || createCompileController({
+    runnerClient,
+    admission,
+    executionEnabled: config.runnerConfig.enabled,
+    maxEvalTimeoutMs: config.runnerConfig.maxEvalTimeoutMs,
+  });
+
+  const submissionHandler = options.submissionHandler || createSubmissionController({
+    runnerClient,
+    admission,
+    executionEnabled: config.runnerConfig.enabled,
+    maxEvalTimeoutMs: config.runnerConfig.maxEvalTimeoutMs,
   });
 
   const app = express();
@@ -77,8 +112,8 @@ function createApp(options = {}) {
   // 5. Route modules with route-specific limiters and route-specific JSON body limits
   app.use('/', createAuthRoutes(rateLimiters.authLimiter, config.bodyLimits.auth));
   app.use('/', createProblemRoutes(config.bodyLimits.admin));
-  app.use('/', createCompileRoutes(config.bodyLimits.execution));
-  app.use('/', createSubmissionRoutes(config.bodyLimits.execution));
+  app.use('/', createCompileRoutes(rateLimiters.runLimiter, config.bodyLimits.execution, compileHandler));
+  app.use('/', createSubmissionRoutes(rateLimiters.submitLimiter, config.bodyLimits.execution, { createSubmission: submissionHandler }));
   app.use('/', createFormatRoutes(rateLimiters.formatLimiter, formatHandler, config.bodyLimits.format));
   app.use('/', createAiRoutes(rateLimiters.aiHintLimiter, config.bodyLimits.aiHint));
 
@@ -116,6 +151,7 @@ function createApp(options = {}) {
 function createShutdownHandler({
   server,
   closeDatabase = closeDB,
+  admission = null,
   exitFn = process.exit,
   timeoutMs = 10_000,
 }) {
@@ -127,6 +163,10 @@ function createShutdownHandler({
     }
     shuttingDown = true;
     console.log(`Received ${signal}. Starting graceful shutdown...`);
+
+    if (admission && typeof admission.beginShutdown === 'function') {
+      admission.beginShutdown();
+    }
 
     const forceTimer = setTimeout(() => {
       console.error('Graceful shutdown timed out; forcing exit.');
@@ -156,13 +196,32 @@ function createShutdownHandler({
 }
 
 async function startServer(options = {}) {
-  const config = options.config || loadAndValidateConfig(options.env || process.env, { requireMongoUri: true });
+  const config = options.config || loadAndValidateConfig(options.env || process.env, {
+    requireMongoUri: true,
+    requireRunnerConfig: true,
+  });
   const connectDatabase = options.connectDB || connectDB;
   const closeDatabase = options.closeDB || closeDB;
 
   await connectDatabase(config.mongoUri);
 
-  const app = createApp({ ...options, config });
+  const runnerClient = options.runnerClient || createRunnerClient({
+    baseUrl: config.runnerConfig.baseUrl,
+    apiSecret: config.runnerConfig.apiSecret,
+  });
+  const admission = options.executionAdmission || createExecutionAdmission({
+    maxConcurrentJobs: config.runnerConfig.maxConcurrentJobs,
+    maxQueueSize: config.runnerConfig.maxQueueSize,
+    queueTimeoutMs: config.runnerConfig.queueTimeoutMs,
+    maxPerUserOutstanding: config.runnerConfig.maxPerUserOutstanding,
+    checkRunnerStatus: ({ requestId } = {}) => runnerClient.getStatus({ requestId }),
+  });
+
+  if (config.runnerConfig.enabled && typeof admission.verifyStartupRunnerState === 'function') {
+    await admission.verifyStartupRunnerState();
+  }
+
+  const app = createApp({ ...options, config, runnerClient, executionAdmission: admission });
   const server = await new Promise((resolve, reject) => {
     const srv = app.listen(config.port, () => {
       console.log(`Server running on port ${config.port}`);
@@ -171,11 +230,11 @@ async function startServer(options = {}) {
     srv.on('error', reject);
   });
 
-  const shutdown = createShutdownHandler({ server, closeDatabase });
+  const shutdown = createShutdownHandler({ server, closeDatabase, admission });
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
 
-  return { app, server, config, shutdown };
+  return { app, server, config, shutdown, admission };
 }
 
 if (require.main === module) {

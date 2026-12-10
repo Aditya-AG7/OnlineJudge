@@ -225,3 +225,245 @@ test('HTTP client disconnect aborts running job and frees concurrency slot', asy
     assert.equal(abortedObserved, true);
   });
 });
+
+test('GET /api/v1/status requires auth, tracks active_jobs, cleanup_pending, request_id, and cleanup_failed', async () => {
+  let startGate;
+  let finishGate;
+  let triggerCleanupFail = false;
+
+  const app = createApp({
+    getSecret: () => 'sec',
+    maxConcurrentJobs: 1,
+    executeJob: async ({ onCleanupStateChange }) => {
+      startGate?.();
+      await new Promise((resolve) => {
+        finishGate = resolve;
+      });
+      if (triggerCleanupFail) {
+        return {
+          status: RESULT_STATUS.INTERNAL_ERROR,
+          cleanupFailed: true,
+          compile: null,
+          executions: [],
+        };
+      }
+      onCleanupStateChange?.(true);
+      await new Promise((r) => setTimeout(r, 40));
+      onCleanupStateChange?.(false);
+      return {
+        status: RESULT_STATUS.SUCCESS,
+        cleanupFailed: false,
+        compile: null,
+        executions: [{ status: RESULT_STATUS.SUCCESS, stdout: 'ok', stderr: '', durationMs: 2, memoryPeakBytes: 1024 }],
+      };
+    },
+  });
+
+  await withServer(app, async (baseUrl) => {
+    // 1. Unauthenticated /status must return 401
+    const unauth = await fetch(`${baseUrl}/api/v1/status`);
+    assert.equal(unauth.status, 401);
+
+    // 2. Idle status
+    const idleRes = await fetch(`${baseUrl}/api/v1/status`, {
+      headers: { authorization: 'Bearer sec' },
+    });
+    assert.equal(idleRes.status, 200);
+    const idleBody = await idleRes.json();
+    assert.equal(idleBody.status, 'ok');
+    assert.equal(typeof idleBody.runner_instance_id, 'string');
+    assert.ok(idleBody.runner_instance_id.length > 0);
+    assert.equal(idleBody.jobs_started, 0);
+    assert.equal(idleBody.startup_cleanup_verified, true);
+    assert.equal(idleBody.active_jobs, 0);
+    assert.equal(idleBody.cleanup_pending, false);
+    assert.equal(idleBody.cleanup_failed, false);
+    assert.equal(idleBody.accepting_jobs, true);
+    assert.equal(idleBody.recent_request_status, 'unknown');
+
+    // 3. Active job shows active_jobs=1, accepting_jobs=false, recent_request_status='active'
+    const started = new Promise((resolve) => {
+      startGate = resolve;
+    });
+    const runPromise = fetch(`${baseUrl}/api/v1/run`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer sec',
+        'x-request-id': 'req-track-1',
+      },
+      body: JSON.stringify({ language: 'python', source_code: 'print(1)' }),
+    });
+    await started;
+
+    const activeStatusRes = await fetch(`${baseUrl}/api/v1/status?request_id=req-track-1`, {
+      headers: { authorization: 'Bearer sec' },
+    });
+    const activeStatus = await activeStatusRes.json();
+    assert.equal(activeStatus.active_jobs, 1);
+    assert.equal(activeStatus.accepting_jobs, false);
+    assert.equal(activeStatus.recent_request_status, 'active');
+
+    // Release execution -> enters 40ms cleanup window
+    finishGate();
+    await new Promise((r) => setTimeout(r, 15));
+    const cleanupStatusRes = await fetch(`${baseUrl}/api/v1/status?request_id=req-track-1`, {
+      headers: { authorization: 'Bearer sec' },
+    });
+    const cleanupStatus = await cleanupStatusRes.json();
+    assert.equal(cleanupStatus.cleanup_pending, true);
+    assert.equal(cleanupStatus.accepting_jobs, false);
+
+    const runRes = await runPromise;
+    assert.equal(runRes.status, 200);
+
+    const doneStatusRes = await fetch(`${baseUrl}/api/v1/status?request_id=req-track-1`, {
+      headers: { authorization: 'Bearer sec' },
+    });
+    const doneStatus = await doneStatusRes.json();
+    assert.equal(doneStatus.active_jobs, 0);
+    assert.equal(doneStatus.cleanup_pending, false);
+    assert.equal(doneStatus.accepting_jobs, true);
+    assert.equal(doneStatus.recent_request_status, 'completed');
+
+    // 4. Failed cleanup latches status='unavailable', cleanup_failed=true, and rejects new POSTs
+    triggerCleanupFail = true;
+    const started2 = new Promise((resolve) => {
+      startGate = resolve;
+    });
+    const failPromise = fetch(`${baseUrl}/api/v1/run`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer sec',
+        'x-request-id': 'req-track-fail',
+      },
+      body: JSON.stringify({ language: 'python', source_code: 'print(2)' }),
+    });
+    await started2;
+    finishGate();
+    const failRes = await failPromise;
+    assert.equal(failRes.status, 500);
+
+    const degradedRes = await fetch(`${baseUrl}/api/v1/status?request_id=req-track-fail`, {
+      headers: { authorization: 'Bearer sec' },
+    });
+    const degraded = await degradedRes.json();
+    assert.equal(degraded.status, 'unavailable');
+    assert.equal(degraded.cleanup_failed, true);
+    assert.equal(degraded.accepting_jobs, false);
+    assert.equal(degraded.recent_request_status, 'cleanup_failed');
+
+    const blockedRes = await fetch(`${baseUrl}/api/v1/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer sec' },
+      body: JSON.stringify({ language: 'python', source_code: 'print(3)' }),
+    });
+    assert.equal(blockedRes.status, 503);
+  });
+});
+
+test('POST /api/v1/evaluate bounds response size, omits stdout, hides non-sample stderr, and truncates large diagnostics', async () => {
+  const app = createApp({
+    getSecret: () => 'sec',
+    maxConcurrentJobs: 1,
+    executeJob: async ({ testCases }) => ({
+      status: RESULT_STATUS.SUCCESS,
+      compile: { status: RESULT_STATUS.SUCCESS, durationMs: 10, memoryPeakBytes: 2048, stdout: '', stderr: '' },
+      executions: testCases.map((tc) => ({
+        id: tc.id,
+        status: RESULT_STATUS.SUCCESS,
+        stdout: tc.id === 'tc-hidden' ? 'EXPECTED_MATCH\n' : 'WRONG\n',
+        stderr: 'E'.repeat(20_000),
+        durationMs: 3,
+        memoryPeakBytes: 1024,
+      })),
+    }),
+  });
+
+  await withServer(app, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/v1/evaluate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer sec' },
+      body: JSON.stringify({
+        language: 'python',
+        source_code: 'print(1)',
+        test_cases: [
+          { id: 'tc-sample', input: '1', expected_output: 'EXPECTED_MATCH', is_sample: true },
+          { id: 'tc-hidden', input: 'SECRET_INPUT', expected_output: 'EXPECTED_MATCH', is_sample: false },
+        ],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.verdict, 'WrongAnswer');
+    assert.equal(body.results[0].stdout, undefined);
+    assert.equal(body.results[1].stdout, undefined);
+    assert.ok(Buffer.byteLength(body.results[0].stderr, 'utf8') <= 8 * 1024);
+    assert.equal(body.results[1].stderr, '');
+    assert.doesNotMatch(JSON.stringify(body), /SECRET_INPUT/);
+  });
+});
+
+test('Runner fails closed when startupCleanupVerified is false and cleans orphaned jobs/cgroups cleanly', async () => {
+  const fs = require('node:fs/promises');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { verifyRunnerStartupEnvironment } = require('../src/startupCleanup');
+
+  // 1. Runner API refuses execution and marks status unavailable if startup_cleanup_verified is false
+  const unverifiedApp = createApp({
+    getSecret: () => 'sec',
+    startupCleanupVerified: false,
+    executeJob: async () => {
+      throw new Error('Should not execute before startup verification');
+    },
+  });
+  await withServer(unverifiedApp, async (baseUrl) => {
+    const st = await (await fetch(`${baseUrl}/api/v1/status`, {
+      headers: { authorization: 'Bearer sec' },
+    })).json();
+    assert.equal(st.status, 'unavailable');
+    assert.equal(st.startup_cleanup_verified, false);
+    assert.equal(st.accepting_jobs, false);
+
+    const r = await fetch(`${baseUrl}/api/v1/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer sec' },
+      body: JSON.stringify({ language: 'python', source_code: 'print(1)' }),
+    });
+    assert.equal(r.status, 503);
+  });
+
+  // 2. Coordinated startup hygiene removes leftover job-* cgroups and workspaces
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-startup-clean-'));
+  try {
+    const cgroupRoot = path.join(tmpRoot, 'cgroup');
+    const jobsRoot = path.join(tmpRoot, 'jobs');
+    const mountsPath = path.join(tmpRoot, 'mounts');
+    const selfCgroupPath = path.join(tmpRoot, 'self_cgroup');
+
+    await fs.mkdir(path.join(cgroupRoot, 'oj-jobs', 'job-stale-1'), { recursive: true });
+    await fs.writeFile(path.join(cgroupRoot, 'cgroup.controllers'), 'cpu memory pids\n');
+    await fs.writeFile(path.join(cgroupRoot, 'cgroup.subtree_control'), 'cpu memory pids\n');
+    await fs.writeFile(path.join(cgroupRoot, 'cgroup.procs'), '');
+    await fs.writeFile(path.join(cgroupRoot, 'oj-jobs', 'cgroup.controllers'), 'cpu memory pids\n');
+    await fs.writeFile(path.join(cgroupRoot, 'oj-jobs', 'cgroup.subtree_control'), 'cpu memory pids\n');
+    await fs.writeFile(path.join(cgroupRoot, 'oj-jobs', 'cgroup.procs'), '');
+    await fs.writeFile(mountsPath, `cgroup2 ${cgroupRoot} cgroup2 rw,nosuid,nodev,noexec,relatime 0 0\n`);
+    await fs.writeFile(selfCgroupPath, '0::/\n');
+
+    await fs.mkdir(path.join(jobsRoot, 'job-stale-1', 'src'), { recursive: true });
+    await fs.writeFile(path.join(jobsRoot, 'job-stale-1', 'src', 'main.py'), 'print(1)');
+
+    const res = await verifyRunnerStartupEnvironment({
+      jobsRoot,
+      cgroupOptions: { profile: 'local', cgroupRoot, mountsPath, selfCgroupPath },
+    });
+    assert.equal(res.verified, true);
+    assert.equal(res.cleanedCgroups, 1);
+    assert.equal(res.cleanedWorkspaces, 1);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
