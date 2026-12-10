@@ -2,37 +2,192 @@ const express = require('express');
 const cors = require('cors');
 require('dotenv').config();
 
-const connectDB = require('./config/db');
-const authRoutes = require('./routes/authRoutes');
-const problemRoutes = require('./routes/problemRoutes');
-const compileRoutes = require('./routes/compileRoutes');
-const submissionRoutes = require('./routes/submissionRoutes');
-const formatRoutes = require('./routes/formatRoutes');
-const aiRoutes = require('./routes/aiRoutes');
+const { loadAndValidateConfig, normalizeOrigin } = require('./config/env');
+const { connectDB, closeDB, isDBConnected } = require('./config/db');
+const { createRateLimiters } = require('./middleware/rateLimiters');
+const { createAuthRoutes } = require('./routes/authRoutes');
+const { createProblemRoutes } = require('./routes/problemRoutes');
+const { createCompileRoutes } = require('./routes/compileRoutes');
+const { createSubmissionRoutes } = require('./routes/submissionRoutes');
+const { createFormatRoutes } = require('./routes/formatRoutes');
+const { createAiRoutes } = require('./routes/aiRoutes');
+const { createFormatController } = require('./controllers/formatController');
 const { requireAuth, requireRole } = require('./middleware/auth');
-
 const { getAllUsers, updateUserRole } = require('./controllers/adminController');
 
-const app = express();
-app.use(cors({ origin: process.env.FRONTEND_URL, credentials: true }));
-app.use(express.json());
+function createCorsOptions(allowedOrigins) {
+  return {
+    origin(origin, callback) {
+      if (!origin) {
+        return callback(null, true);
+      }
+      const normalized = normalizeOrigin(origin);
+      if (allowedOrigins.includes(normalized)) {
+        return callback(null, true);
+      }
+      const err = new Error('Not allowed by CORS');
+      err.status = 403;
+      return callback(err);
+    },
+    credentials: false,
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  };
+}
 
-connectDB();
+function createApp(options = {}) {
+  const config = options.config || loadAndValidateConfig(process.env, { requireMongoUri: false });
+  const checkDbConnected = options.isDBConnected || isDBConnected;
+  const rateLimiters = options.rateLimiters || createRateLimiters(config.rateLimits);
+  const formatHandler = options.formatHandler || createFormatController({
+    maxConcurrentJobs: config.formatConfig.maxConcurrentJobs,
+    timeoutMs: config.formatConfig.timeoutMs,
+    maxOutputBytes: config.formatConfig.maxOutputBytes,
+    workerMaxOldSpaceMb: config.formatConfig.workerMaxOldSpaceMb,
+    enableNative: config.formatConfig.enableNative,
+    enablePython: config.formatConfig.enablePython,
+  });
 
-app.use('/', authRoutes);
-app.use('/', problemRoutes);
-app.use('/', compileRoutes);
-app.use('/', submissionRoutes);
-app.use('/', formatRoutes);
-app.use('/', aiRoutes);
+  const app = express();
+  app.disable('x-powered-by');
 
-app.get('/profile', requireAuth, (req, res) => {
-  res.json({ message: `Hello ${req.user.username}, you are logged in as ${req.user.type}` });
-});
+  // 1. Proxy trust configured before any rate limiters:
+  // Production sets trust proxy = 1 exclusively for the single Caddy reverse proxy
+  // on an isolated Docker network where direct external access to Express is blocked.
+  if (config.trustProxyHops) {
+    app.set('trust proxy', config.trustProxyHops);
+  }
 
-// Admin User Management Routes
-app.get('/admin/users', requireAuth, requireRole('admin'), getAllUsers);
-app.patch('/admin/users/:id/role', requireAuth, requireRole('admin'), updateUserRole);
+  // 2. Health probe is unauthenticated and exempt from CORS/rate limiting
+  app.get('/health', (_req, res) => {
+    if (checkDbConnected()) {
+      return res.status(200).json({ status: 'ok', database: 'connected' });
+    }
+    return res.status(503).json({ status: 'unavailable', database: 'disconnected' });
+  });
 
-const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+  // 3. Strict CORS before rate limiters so preflight OPTIONS and origin denials work cleanly
+  app.use(cors(createCorsOptions(config.allowedOrigins)));
+
+  // 4. General IP rate limiter executes BEFORE any route-specific JSON body parsing
+  app.use(rateLimiters.generalLimiter);
+
+  const defaultJsonParser = express.json({ limit: config.bodyLimits.default });
+
+  // 5. Route modules with route-specific limiters and route-specific JSON body limits
+  app.use('/', createAuthRoutes(rateLimiters.authLimiter, config.bodyLimits.auth));
+  app.use('/', createProblemRoutes(config.bodyLimits.admin));
+  app.use('/', createCompileRoutes(config.bodyLimits.execution));
+  app.use('/', createSubmissionRoutes(config.bodyLimits.execution));
+  app.use('/', createFormatRoutes(rateLimiters.formatLimiter, formatHandler, config.bodyLimits.format));
+  app.use('/', createAiRoutes(rateLimiters.aiHintLimiter, config.bodyLimits.aiHint));
+
+  app.get('/profile', requireAuth, (req, res) => {
+    res.json({ message: `Hello ${req.user.username}, you are logged in as ${req.user.type}` });
+  });
+
+  // Admin User Management Routes (default 256kb body limit)
+  app.get('/admin/users', requireAuth, requireRole('admin'), getAllUsers);
+  app.patch('/admin/users/:id/role', requireAuth, requireRole('admin'), defaultJsonParser, updateUserRole);
+
+  // Global error handler: avoids leaking stack traces, paths, secrets, or raw DB errors
+  app.use((err, _req, res, _next) => {
+    if (err && (err.type === 'entity.too.large' || err.status === 413)) {
+      return res.status(413).json({ error: 'Request payload exceeds size limit' });
+    }
+    if (
+      err &&
+      (err.type === 'entity.parse.failed' ||
+        (err instanceof SyntaxError && err.status === 400))
+    ) {
+      return res.status(400).json({ error: 'Invalid JSON payload' });
+    }
+    if (err && err.status === 403 && err.message === 'Not allowed by CORS') {
+      return res.status(403).json({ error: 'Not allowed by CORS' });
+    }
+
+    console.error('Unhandled request error:', err ? err.message || err : 'Unknown error');
+    return res.status(500).json({ error: 'Internal server error' });
+  });
+
+  return app;
+}
+
+function createShutdownHandler({
+  server,
+  closeDatabase = closeDB,
+  exitFn = process.exit,
+  timeoutMs = 10_000,
+}) {
+  let shuttingDown = false;
+
+  return async function shutdown(signal) {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    console.log(`Received ${signal}. Starting graceful shutdown...`);
+
+    const forceTimer = setTimeout(() => {
+      console.error('Graceful shutdown timed out; forcing exit.');
+      exitFn(1);
+    }, timeoutMs);
+    if (typeof forceTimer.unref === 'function') {
+      forceTimer.unref();
+    }
+
+    try {
+      await new Promise((resolve) => {
+        if (!server || !server.listening) {
+          return resolve();
+        }
+        return server.close(() => resolve());
+      });
+      await closeDatabase();
+      clearTimeout(forceTimer);
+      console.log('Graceful shutdown complete.');
+      exitFn(0);
+    } catch (err) {
+      clearTimeout(forceTimer);
+      console.error('Error during graceful shutdown:', err ? err.message || err : 'Unknown error');
+      exitFn(1);
+    }
+  };
+}
+
+async function startServer(options = {}) {
+  const config = options.config || loadAndValidateConfig(options.env || process.env, { requireMongoUri: true });
+  const connectDatabase = options.connectDB || connectDB;
+  const closeDatabase = options.closeDB || closeDB;
+
+  await connectDatabase(config.mongoUri);
+
+  const app = createApp({ ...options, config });
+  const server = await new Promise((resolve, reject) => {
+    const srv = app.listen(config.port, () => {
+      console.log(`Server running on port ${config.port}`);
+      resolve(srv);
+    });
+    srv.on('error', reject);
+  });
+
+  const shutdown = createShutdownHandler({ server, closeDatabase });
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+
+  return { app, server, config, shutdown };
+}
+
+if (require.main === module) {
+  startServer().catch((err) => {
+    console.error('Server startup aborted:', err ? err.message || err : 'Unknown error');
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  createApp,
+  createCorsOptions,
+  createShutdownHandler,
+  startServer,
+};

@@ -167,7 +167,10 @@ async function createSubmission(req, res) {
     });
   } catch (err) {
     console.error('createSubmission error:', err);
-    return res.status(500).json({ error: err.message || 'Something went wrong creating submission' });
+    const message = process.env.NODE_ENV === 'production'
+      ? 'Something went wrong creating submission'
+      : (err.message || 'Something went wrong creating submission');
+    return res.status(500).json({ error: message });
   } finally {
     // Clean up temporary job directory
     if (fs.existsSync(jobDir)) {

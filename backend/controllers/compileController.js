@@ -100,7 +100,10 @@ async function runCode(req, res) {
     }
   } catch (err) {
     console.error('runCode error:', err);
-    return res.status(500).json({ error: err.message || 'Something went wrong compiling or executing code' });
+    const message = process.env.NODE_ENV === 'production'
+      ? 'Something went wrong compiling or executing code'
+      : (err.message || 'Something went wrong compiling or executing code');
+    return res.status(500).json({ error: message });
   }
 }
 

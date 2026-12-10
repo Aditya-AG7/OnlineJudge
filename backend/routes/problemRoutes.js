@@ -1,5 +1,4 @@
 const express = require('express');
-const router = express.Router();
 const { requireAuth, requireRole } = require('../middleware/auth');
 const {
   getAllProblems,
@@ -9,12 +8,23 @@ const {
   deleteProblem,
   addTestCase,
 } = require('../controllers/problemController');
+const { DEFAULT_BODY_LIMITS } = require('../config/env');
 
-router.get('/problems', requireAuth, getAllProblems);
-router.get('/problems/:id', requireAuth, getProblemById);
-router.post('/problems', requireAuth, requireRole('problem_setter', 'admin'), createProblem);
-router.put('/problems/:id', requireAuth, requireRole('problem_setter', 'admin'), updateProblem);
-router.delete('/problems/:id', requireAuth, requireRole('problem_setter', 'admin'), deleteProblem);
-router.post('/problems/:id/testcases', requireAuth, requireRole('problem_setter', 'admin'), addTestCase);
+function createProblemRoutes(adminBodyLimit = DEFAULT_BODY_LIMITS.admin) {
+  const router = express.Router();
+  const adminJsonParser = express.json({ limit: adminBodyLimit });
 
-module.exports = router;
+  router.get('/problems', requireAuth, getAllProblems);
+  router.get('/problems/:id', requireAuth, getProblemById);
+  router.post('/problems', requireAuth, requireRole('problem_setter', 'admin'), adminJsonParser, createProblem);
+  router.put('/problems/:id', requireAuth, requireRole('problem_setter', 'admin'), adminJsonParser, updateProblem);
+  router.delete('/problems/:id', requireAuth, requireRole('problem_setter', 'admin'), deleteProblem);
+  router.post('/problems/:id/testcases', requireAuth, requireRole('problem_setter', 'admin'), adminJsonParser, addTestCase);
+
+  return router;
+}
+
+const defaultRouter = createProblemRoutes();
+
+module.exports = defaultRouter;
+module.exports.createProblemRoutes = createProblemRoutes;
