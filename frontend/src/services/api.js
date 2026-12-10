@@ -1,53 +1,166 @@
-// API Service Utility for Authentication Endpoints
+import {
+  REQUEST_TIMEOUTS_MS,
+  resolveApiBaseUrl,
+  parseRetryAfterSeconds,
+  formatApiErrorMessage,
+} from '../config/runtimeConfig.js';
 
-const API_BASE = (import.meta.env.VITE_API_URL || 'http://localhost:5000').replace(/\/$/, '');
+const API_BASE = resolveApiBaseUrl();
+
+function combineAbortSignals(externalSignal, timeoutMs) {
+  const controller = new AbortController();
+  let timedOut = false;
+  let abortedByCaller = false;
+
+  const onExternalAbort = () => {
+    abortedByCaller = true;
+    controller.abort();
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      abortedByCaller = true;
+      controller.abort();
+      return {
+        signal: controller.signal,
+        cleanup: () => {},
+        didTimeout: () => false,
+        didCallerAbort: () => true,
+      };
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  let timer = null;
+  if (Number.isInteger(timeoutMs) && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup() {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+    didTimeout: () => timedOut,
+    didCallerAbort: () => abortedByCaller,
+  };
+}
 
 /**
- * Common fetch wrapper with error handling and JSON parsing
+ * Common fetch wrapper with bounded timeouts, cancellation, Retry-After inspection, and structured errors.
  */
-async function request(endpoint, options = {}) {
-  const token = localStorage.getItem('oj_token');
-  
+export async function request(endpoint, options = {}, requestMeta = {}) {
+  const {
+    timeoutMs = REQUEST_TIMEOUTS_MS.DEFAULT,
+    action = 'request',
+    fetchFn = globalThis.fetch,
+  } = requestMeta;
+
+  const token = typeof localStorage !== 'undefined' ? localStorage.getItem('oj_token') : null;
+
   const headers = {
     'Content-Type': 'application/json',
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...options.headers,
   };
 
+  const { signal, cleanup, didTimeout, didCallerAbort } = combineAbortSignals(
+    options.signal,
+    timeoutMs
+  );
+
   const config = {
     ...options,
     headers,
+    signal,
   };
 
   const url = endpoint.startsWith('/') ? `${API_BASE}${endpoint}` : `${API_BASE}/${endpoint}`;
 
   try {
-    const response = await fetch(url, config);
+    const response = await fetchFn(url, config);
     const data = await response.json().catch(() => ({}));
 
     if (!response.ok) {
-      if (response.status === 401) {
+      if (response.status === 401 && typeof localStorage !== 'undefined') {
         localStorage.removeItem('oj_token');
         localStorage.removeItem('oj_user');
       }
-      const errorMsg = data.error || data.message || `Request failed with status ${response.status}`;
-      const err = new Error(errorMsg);
+
+      const rawRetryAfter = response.headers?.get?.('Retry-After') || null;
+      const retryAfterSeconds = parseRetryAfterSeconds(rawRetryAfter);
+      const serverMessage = typeof data.error === 'string'
+        ? data.error
+        : typeof data.message === 'string'
+          ? data.message
+          : '';
+
+      const formattedMessage = formatApiErrorMessage({
+        status: response.status,
+        serverMessage,
+        retryAfterSeconds,
+        action,
+      });
+
+      const err = new Error(formattedMessage);
       err.status = response.status;
+      err.serverMessage = serverMessage;
+      err.retryAfterSeconds = retryAfterSeconds;
+      err.isTimeout = response.status === 504;
+      err.isNetworkError = false;
+      err.isCancelled = false;
       throw err;
     }
 
     return data;
   } catch (err) {
-    console.error(`API Error [${endpoint}]:`, err.message);
-    throw err;
+    if (err && typeof err.status === 'number') {
+      throw err;
+    }
+
+    if (didCallerAbort()) {
+      const cancelErr = new Error('Request was cancelled');
+      cancelErr.status = null;
+      cancelErr.isCancelled = true;
+      cancelErr.isTimeout = false;
+      cancelErr.isNetworkError = false;
+      throw cancelErr;
+    }
+
+    if (didTimeout()) {
+      const timeoutErr = new Error(
+        formatApiErrorMessage({ isTimeout: true, action })
+      );
+      timeoutErr.status = null;
+      timeoutErr.isCancelled = false;
+      timeoutErr.isTimeout = true;
+      timeoutErr.isNetworkError = false;
+      throw timeoutErr;
+    }
+
+    const netErr = new Error(
+      formatApiErrorMessage({ isNetworkError: true, action })
+    );
+    netErr.status = null;
+    netErr.isCancelled = false;
+    netErr.isTimeout = false;
+    netErr.isNetworkError = true;
+    throw netErr;
+  } finally {
+    cleanup();
   }
 }
 
 export const authAPI = {
-  /**
-   * Register a new user
-   * @param {Object} userData { full_name, username, email, password }
-   */
   async register(userData) {
     return request('/register', {
       method: 'POST',
@@ -55,10 +168,6 @@ export const authAPI = {
     });
   },
 
-  /**
-   * Login user
-   * @param {Object} credentials { username, password }
-   */
   async login(credentials) {
     return request('/login', {
       method: 'POST',
@@ -66,9 +175,6 @@ export const authAPI = {
     });
   },
 
-  /**
-   * Get user profile details
-   */
   async getProfile() {
     return request('/profile', {
       method: 'GET',
@@ -77,20 +183,12 @@ export const authAPI = {
 };
 
 export const adminAPI = {
-  /**
-   * Fetch all registered users (Admin only)
-   */
   async getUsers() {
     return request('/admin/users', {
       method: 'GET',
     });
   },
 
-  /**
-   * Update a user's role (Admin only)
-   * @param {string} userId 
-   * @param {string} role ('user' | 'problem_setter' | 'admin')
-   */
   async updateUserRole(userId, role) {
     return request(`/admin/users/${userId}/role`, {
       method: 'PATCH',
@@ -100,28 +198,18 @@ export const adminAPI = {
 };
 
 export const problemAPI = {
-  /**
-   * Fetch all non-deleted problems (GET /problems)
-   */
   async getProblems() {
     return request('/problems', {
       method: 'GET',
     });
   },
 
-  /**
-   * Fetch problem by ID with sample test cases (GET /problems/:id)
-   */
   async getProblemById(id) {
     return request(`/problems/${id}`, {
       method: 'GET',
     });
   },
 
-  /**
-   * Create a new problem (POST /problems)
-   * @param {Object} problemData { title, statement, constraints, difficulty, tags, time_limit_ms, memory_limit_kb }
-   */
   async createProblem(problemData) {
     return request('/problems', {
       method: 'POST',
@@ -129,11 +217,6 @@ export const problemAPI = {
     });
   },
 
-  /**
-   * Add a testcase to a problem (POST /problems/:id/testcases)
-   * @param {string} problemId
-   * @param {Object} testCaseData { input, output, is_sample }
-   */
   async addTestCase(problemId, testCaseData) {
     return request(`/problems/${problemId}/testcases`, {
       method: 'POST',
@@ -144,77 +227,109 @@ export const problemAPI = {
 
 export const compileAPI = {
   /**
-   * Execute C++ code against input (POST /run)
-   * @param {Object} data { source_code, input }
+   * Execute user code against a single stdin payload (POST /run).
    */
-  async runCode(data) {
-    return request('/run', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    });
+  async runCode(data, options = {}) {
+    return request(
+      '/run',
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+        signal: options.signal,
+      },
+      {
+        timeoutMs: REQUEST_TIMEOUTS_MS.RUN,
+        action: 'run',
+        fetchFn: options.fetchFn,
+      }
+    );
   },
 };
 
 export const submissionAPI = {
   /**
-   * Submit code for problem evaluation (POST /submissions)
-   * @param {Object} data { problem_id, source_code }
+   * Submit code for full problem evaluation (POST /submissions).
    */
-  async submitCode(data) {
-    return request('/submissions', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    });
+  async submitCode(data, options = {}) {
+    return request(
+      '/submissions',
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+        signal: options.signal,
+      },
+      {
+        timeoutMs: REQUEST_TIMEOUTS_MS.SUBMIT,
+        action: 'submit',
+        fetchFn: options.fetchFn,
+      }
+    );
   },
 
-  /**
-   * Fetch submission by ID with results (GET /submissions/:id)
-   * @param {string} id
-   */
-  async getSubmissionById(id) {
-    return request(`/submissions/${id}`, {
-      method: 'GET',
-    });
+  async getSubmissionById(id, options = {}) {
+    return request(
+      `/submissions/${id}`,
+      {
+        method: 'GET',
+        signal: options.signal,
+      },
+      {
+        timeoutMs: REQUEST_TIMEOUTS_MS.DEFAULT,
+        action: 'request',
+        fetchFn: options.fetchFn,
+      }
+    );
   },
 
-  /**
-   * Fetch submissions list for problem or user (GET /submissions?problem_id=...)
-   * @param {Object} params { problem_id, user_id }
-   */
-  async getSubmissions(params = {}) {
+  async getSubmissions(params = {}, options = {}) {
     const query = new URLSearchParams(params).toString();
-    return request(`/submissions${query ? `?${query}` : ''}`, {
-      method: 'GET',
-    });
+    return request(
+      `/submissions${query ? `?${query}` : ''}`,
+      {
+        method: 'GET',
+        signal: options.signal,
+      },
+      {
+        timeoutMs: REQUEST_TIMEOUTS_MS.DEFAULT,
+        action: 'request',
+        fetchFn: options.fetchFn,
+      }
+    );
   },
 };
 
 export const formatAPI = {
-  /**
-   * Format code (POST /format)
-   * @param {Object} data { source_code, language }
-   */
-  async formatCode(data) {
-    return request('/format', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    });
+  async formatCode(data, options = {}) {
+    return request(
+      '/format',
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+        signal: options.signal,
+      },
+      {
+        timeoutMs: REQUEST_TIMEOUTS_MS.FORMAT,
+        action: 'format',
+        fetchFn: options.fetchFn,
+      }
+    );
   },
 };
 
 export const aiAPI = {
-  /**
-   * Get AI Hint from Gemini (POST /ai/hint)
-   * @param {Object} data { problem_id, source_code }
-   */
-  async getHint(data) {
-    return request('/ai/hint', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    });
+  async getHint(data, options = {}) {
+    return request(
+      '/ai/hint',
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+        signal: options.signal,
+      },
+      {
+        timeoutMs: REQUEST_TIMEOUTS_MS.DEFAULT,
+        action: 'request',
+        fetchFn: options.fetchFn,
+      }
+    );
   },
 };
-
-
-
-

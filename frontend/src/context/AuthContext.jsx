@@ -23,8 +23,13 @@ export const AuthProvider = ({ children }) => {
           // Verify token validity by calling profile API
           await authAPI.getProfile();
         } catch (err) {
-          console.warn('Session expired or invalid token:', err);
-          logout();
+          if (err?.status === 401) {
+            console.warn('Session expired or invalid token:', err);
+            logout();
+          } else {
+            // Preserve token across temporary 429/503/504 or offline errors
+            console.warn('Unable to verify session due to temporary backend error:', err?.message);
+          }
         }
       }
       setLoading(false);

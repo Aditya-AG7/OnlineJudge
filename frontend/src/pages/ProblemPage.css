@@ -604,6 +604,11 @@
   color: #38bdf8;
 }
 
+.mini-verdict.verdict-notexecuted {
+  background-color: rgba(157, 163, 174, 0.16);
+  color: #9da3ae;
+}
+
 .tc-input-detail-box, .tc-sample-details-box {
   display: flex;
   flex-direction: column;
@@ -738,7 +743,10 @@
 
 .status-tag.status-compileerror,
 .status-tag.status-runtimeerror,
-.status-tag.status-timelimitexceeded {
+.status-tag.status-timelimitexceeded,
+.status-tag.status-memorylimitexceeded,
+.status-tag.status-outputlimitexceeded,
+.status-tag.status-unknown {
   background-color: rgba(255, 59, 48, 0.15);
   color: #ff3b30;
   border: 1px solid rgba(255, 59, 48, 0.3);
@@ -800,7 +808,10 @@
 .overall-verdict-card.verdict-wronganswer,
 .overall-verdict-card.verdict-compileerror,
 .overall-verdict-card.verdict-runtimeerror,
-.overall-verdict-card.verdict-timelimitexceeded {
+.overall-verdict-card.verdict-timelimitexceeded,
+.overall-verdict-card.verdict-memorylimitexceeded,
+.overall-verdict-card.verdict-outputlimitexceeded,
+.overall-verdict-card.verdict-unknown {
   background-color: rgba(255, 59, 48, 0.12);
   border-color: rgba(255, 59, 48, 0.3);
 }
@@ -1230,7 +1241,10 @@
 .verdict-tag.verdict-wronganswer,
 .verdict-tag.verdict-compileerror,
 .verdict-tag.verdict-runtimeerror,
-.verdict-tag.verdict-timelimitexceeded {
+.verdict-tag.verdict-timelimitexceeded,
+.verdict-tag.verdict-memorylimitexceeded,
+.verdict-tag.verdict-outputlimitexceeded,
+.verdict-tag.verdict-unknown {
   background-color: rgba(255, 59, 48, 0.15);
   color: #ff3b30;
   border: 1px solid rgba(255, 59, 48, 0.3);

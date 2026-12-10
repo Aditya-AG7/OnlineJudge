@@ -5,13 +5,20 @@ import {
 } from 'react-resizable-panels';
 import {
   ArrowLeft, Clock, HardDrive, Tag, Sparkles,
-  AlertCircle, RefreshCw, Terminal, FileText, Code2, Play, Send,
+  AlertCircle, RefreshCw, Terminal, FileText, Code2, Send,
   CheckCircle2, XCircle, X, Check, Plus, Layers,
   ChevronLeft, ChevronRight, ChevronDown, ChevronUp
 } from 'lucide-react';
 import { problemAPI, compileAPI, submissionAPI, formatAPI, aiAPI } from '../services/api';
 import { useProblemActions } from '../context/ProblemActionsContext';
 import { MarkdownRenderer } from '../components/MarkdownRenderer';
+import {
+  canFormatLanguage,
+  resolveSubmissionVerdict,
+  getVerdictDisplay,
+  validateSubmitRequestPayload,
+} from '../config/runtimeConfig';
+import { executeSequentialRunBatch } from '../services/executionRunner';
 import './ProblemPage.css';
 
 // Starter code templates per language
@@ -52,27 +59,34 @@ const LANG_DISPLAY_NAMES = {
 const SubmissionVerdictDetails = ({ submission, showBreakdown = true }) => {
   if (!submission) return null;
 
-  const statusLower = (submission.status || '').toLowerCase();
-  const results = submission.results || [];
+  const effectiveVerdict = resolveSubmissionVerdict(submission);
+  const verdictMeta = getVerdictDisplay(effectiveVerdict);
+  const isAccepted = effectiveVerdict === 'Accepted';
+  const isCompileFailure =
+    effectiveVerdict === 'CompileError' ||
+    effectiveVerdict === 'CompilationTimeout' ||
+    effectiveVerdict === 'CompilationResourceLimitExceeded';
+
+  const results = Array.isArray(submission.results) ? submission.results : [];
   const passedCount = results.filter((r) => r.verdict === 'Passed').length;
-  const totalCount = submission.total_test_cases ?? (submission.problem?.total_test_cases) ?? results.length;
+  const totalCount = submission.total_test_cases ?? submission.problem?.total_test_cases ?? results.length;
 
   const sampleResults = results.filter((resItem) => resItem.testcase?.is_sample);
 
   return (
     <div className="submission-result-view">
       {/* Verdict Banner Card */}
-      <div className={`overall-verdict-card verdict-${statusLower}`}>
+      <div className={`overall-verdict-card verdict-${verdictMeta.cssKey}`}>
         <div className="verdict-icon-group">
-          {submission.status === 'Accepted' ? (
+          {isAccepted ? (
             <CheckCircle2 size={26} className="icon-accepted" />
           ) : (
             <XCircle size={26} className="icon-rejected" />
           )}
           <div>
-            <h3 className="verdict-title">{submission.status}</h3>
+            <h3 className="verdict-title">{verdictMeta.label}</h3>
             <div className="verdict-meta-container" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginTop: '0.2rem', flexWrap: 'wrap' }}>
-              {submission.status !== 'CompileError' && (
+              {!isCompileFailure && (
                 <>
                   <span className="verdict-meta">
                     {passedCount} / {totalCount} test cases passed
@@ -91,10 +105,12 @@ const SubmissionVerdictDetails = ({ submission, showBreakdown = true }) => {
       {/* Test Case Breakdown (Rendered only when showBreakdown is true) */}
       {showBreakdown && (
         <>
-          {submission.status === 'CompileError' ? (
+          {isCompileFailure ? (
             <div className="code-output-block error-block" style={{ marginTop: '0.75rem' }}>
               <span className="output-block-label text-red">Compilation Failed:</span>
-              <p className="code-output-text">Your code failed to compile. No test cases were executed.</p>
+              <pre className="code-output-text">
+                {submission.compile_error || 'Your code failed to compile. No test cases were executed.'}
+              </pre>
             </div>
           ) : (
             <div className="testcase-results-list">
@@ -102,6 +118,7 @@ const SubmissionVerdictDetails = ({ submission, showBreakdown = true }) => {
               {sampleResults.length > 0 ? (
                 sampleResults.map((resItem, idx) => {
                   const isPassed = resItem.verdict === 'Passed';
+                  const tcVerdictMeta = getVerdictDisplay(resItem.verdict);
 
                   return (
                     <div key={resItem._id || idx} className={`tc-result-item ${isPassed ? 'passed' : 'failed'}`}>
@@ -112,9 +129,9 @@ const SubmissionVerdictDetails = ({ submission, showBreakdown = true }) => {
                         </div>
 
                         <div className="tc-status-meta">
-                          <span className={`tc-verdict-tag verdict-${(resItem.verdict || '').toLowerCase()}`}>
+                          <span className={`tc-verdict-tag verdict-${tcVerdictMeta.cssKey}`}>
                             {isPassed ? <Check size={12} /> : <X size={12} />}
-                            <span>{resItem.verdict}</span>
+                            <span>{tcVerdictMeta.label}</span>
                           </span>
                           <span className="tc-time">{resItem.exec_time_ms || 0} ms</span>
                         </div>
@@ -135,13 +152,23 @@ const SubmissionVerdictDetails = ({ submission, showBreakdown = true }) => {
                               <pre className="diff-val">{resItem.testcase.output}</pre>
                             </div>
                           )}
+                          {resItem.stderr && (
+                            <div className="diff-item">
+                              <span className="diff-lbl text-amber">Stderr:</span>
+                              <pre className="diff-val text-amber">{resItem.stderr}</pre>
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
                   );
                 })
               ) : (
-                <p className="no-cases-text">No sample test case details available.</p>
+                <p className="no-cases-text">
+                  {totalCount > 0
+                    ? 'All evaluated test cases are hidden.'
+                    : 'No sample test case details available.'}
+                </p>
               )}
             </div>
           )}
@@ -188,6 +215,8 @@ export const ProblemPage = () => {
   const [running, setRunning] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [formatting, setFormatting] = useState(false);
+  const [runProgress, setRunProgress] = useState(null);
+  const [uncertainSubmitPending, setUncertainSubmitPending] = useState(false);
   const [gettingHint, setGettingHint] = useState(false);
   const [hintContent, setHintContent] = useState(null);
   const [hintError, setHintError] = useState(null);
@@ -196,6 +225,25 @@ export const ProblemPage = () => {
   const [runResult, setRunResult] = useState(null);
   const [submissionResult, setSubmissionResult] = useState(null);
   const [apiError, setApiError] = useState(null);
+
+  // Synchronous action lock & lifecycle cancellation refs
+  const activeActionRef = useRef(null);
+  const activeRequestAbortRef = useRef(null);
+  const pageEpochRef = useRef(0);
+
+  const tryBeginAction = (actionType) => {
+    if (activeActionRef.current !== null) {
+      return false;
+    }
+    activeActionRef.current = actionType;
+    return true;
+  };
+
+  const endAction = (actionType) => {
+    if (activeActionRef.current === actionType) {
+      activeActionRef.current = null;
+    }
+  };
 
   // Left Panel Tabs & Submissions State
   const [activeLeftTab, setActiveLeftTab] = useState('description'); // 'description' | 'submissions'
@@ -251,21 +299,45 @@ export const ProblemPage = () => {
 
   // Format Code handler (POST /format)
   const handleFormat = async () => {
-    if (formatting || running || submitting || !code) return;
+    if (!code) return;
+
+    if (!canFormatLanguage(language)) {
+      setApiError(`Code formatting for ${LANG_DISPLAY_NAMES[language] || language} is not enabled in this environment.`);
+      return;
+    }
+
+    if (!tryBeginAction('format')) {
+      return;
+    }
+
+    const epoch = pageEpochRef.current;
+    const controller = new AbortController();
+    activeRequestAbortRef.current = controller;
 
     setFormatting(true);
     setApiError(null);
+    setUncertainSubmitPending(false);
 
     try {
-      const res = await formatAPI.formatCode({
-        source_code: code,
-        language,
-      });
+      const res = await formatAPI.formatCode(
+        {
+          source_code: code,
+          language,
+        },
+        { signal: controller.signal }
+      );
 
-      if (res && res.formatted_code) {
+      if (pageEpochRef.current !== epoch || controller.signal.aborted) {
+        return;
+      }
+
+      if (res && typeof res.formatted_code === 'string') {
         setCode(res.formatted_code);
       }
     } catch (err) {
+      if (err?.isCancelled || pageEpochRef.current !== epoch) {
+        return;
+      }
       console.error('Format code error:', err);
       if (err.status === 401) {
         navigate('/login');
@@ -273,7 +345,13 @@ export const ProblemPage = () => {
       }
       setApiError(err.message || 'Failed to format code.');
     } finally {
-      setFormatting(false);
+      if (activeRequestAbortRef.current === controller) {
+        activeRequestAbortRef.current = null;
+      }
+      endAction('format');
+      if (pageEpochRef.current === epoch) {
+        setFormatting(false);
+      }
     }
   };
 
@@ -313,6 +391,9 @@ export const ProblemPage = () => {
   const handleKeyDown = (e) => {
     if (e.key === 'Tab') {
       e.preventDefault();
+      if (activeActionRef.current === 'format' || formatting) {
+        return;
+      }
       const textarea = e.target;
       const start = textarea.selectionStart;
       const end = textarea.selectionEnd;
@@ -438,16 +519,31 @@ export const ProblemPage = () => {
   };
 
   useEffect(() => {
+    const epoch = ++pageEpochRef.current;
+
     if (id) {
       fetchProblemDetails();
       setRunResult(null);
+      setRunProgress(null);
       setSubmissionResult(null);
       setApiError(null);
+      setUncertainSubmitPending(false);
       setSelectedSubmissionDetail(null);
       if (STARTER_TEMPLATES[language]) {
         setCode(STARTER_TEMPLATES[language]);
       }
     }
+
+    return () => {
+      if (pageEpochRef.current === epoch) {
+        pageEpochRef.current += 1;
+      }
+      if (activeRequestAbortRef.current) {
+        activeRequestAbortRef.current.abort();
+        activeRequestAbortRef.current = null;
+      }
+      activeActionRef.current = null;
+    };
   }, [id]);
 
   // Combined testcases list (sample test cases + user-added custom test cases)
@@ -497,9 +593,18 @@ export const ProblemPage = () => {
     setCustomTestCases(prev => prev.map(c => c.id === caseId ? { ...c, input: newInput } : c));
   };
 
-  // Handler for Run button (POST /run)
+  // Sequential Handler for Run button (POST /run)
   const handleRun = async () => {
-    if (running || submitting) return;
+    if (!tryBeginAction('run')) return;
+
+    const epoch = pageEpochRef.current;
+    const controller = new AbortController();
+    activeRequestAbortRef.current = controller;
+
+    // Immutable snapshot of editor state and test cases at trigger time
+    const snapshotLanguage = language;
+    const snapshotCode = code;
+    const snapshotCases = allTestCases.map((tc) => ({ ...tc }));
 
     if (outputPanelRef.current && outputPanelRef.current.isCollapsed()) {
       outputPanelRef.current.expand();
@@ -507,81 +612,80 @@ export const ProblemPage = () => {
     }
 
     setRunning(true);
+    setRunProgress(snapshotCases.length > 0 ? { current: 1, total: snapshotCases.length } : null);
     setApiError(null);
+    setUncertainSubmitPending(false);
+    setRunResult(null);
     setActiveOutputTab('run');
 
     try {
-      if (allTestCases.length === 0) {
-        // Run with empty input if no test cases exist
-        const res = await compileAPI.runCode({
-          source_code: code,
-          input: '',
-          language,
-        });
-        setRunResult({
-          mode: 'single',
-          ...res,
-        });
-      } else {
-        // Run against all sample & custom test cases
-        const results = await Promise.all(
-          allTestCases.map(async (tc) => {
-            const res = await compileAPI.runCode({
-              source_code: code,
-              input: tc.input || '',
-              language,
+      const batchResult = await executeSequentialRunBatch({
+        language: snapshotLanguage,
+        sourceCode: snapshotCode,
+        testCases: snapshotCases,
+        runCodeFn: compileAPI.runCode,
+        signal: controller.signal,
+        onProgress: (progress) => {
+          if (pageEpochRef.current === epoch && !controller.signal.aborted) {
+            setRunProgress(progress);
+          }
+        },
+        onCaseComplete: (partialCases) => {
+          if (pageEpochRef.current === epoch && !controller.signal.aborted) {
+            setRunResult({
+              status: 'Partial',
+              cases: partialCases,
             });
-            return { tc, res };
-          })
-        );
+          }
+        },
+      });
 
-        const compileErr = results.find(r => r.res.status === 'CompileError');
-        if (compileErr) {
+      if (pageEpochRef.current !== epoch || controller.signal.aborted || batchResult.cancelled) {
+        return;
+      }
+
+      if (batchResult.validationError) {
+        setApiError(batchResult.validationError);
+        return;
+      }
+
+      if (batchResult.ok) {
+        if (batchResult.mode === 'single') {
+          setRunResult({
+            mode: 'single',
+            ...batchResult.singleResult,
+          });
+        } else if (batchResult.compileError) {
           setRunResult({
             status: 'CompileError',
-            error: compileErr.res.error,
+            error: batchResult.compileError,
           });
         } else {
-          const parsedCases = results.map(({ tc, res }) => {
-            let verdict = 'Failed';
-            let actualOutput = res.output || '';
-            let errorInfo = res.error || '';
-
-            if (res.status === 'TimeLimitExceeded') {
-              verdict = 'TimeLimitExceeded';
-              actualOutput = 'Time Limit Exceeded (5000ms)';
-            } else if (res.status === 'RuntimeError') {
-              verdict = 'RuntimeError';
-              actualOutput = res.error || res.output || 'Runtime Error';
-            } else if (tc.isSample) {
-              const trimmedActual = (res.output || '').replace(/\s+$/, '');
-              const trimmedExpected = (tc.output || '').replace(/\s+$/, '');
-              verdict = trimmedActual === trimmedExpected ? 'Passed' : 'Failed';
-            } else {
-              verdict = 'Success';
-            }
-
-            return {
-              id: tc.id,
-              name: tc.name,
-              isSample: tc.isSample,
-              isCustom: tc.isCustom,
-              input: tc.input || '',
-              expectedOutput: tc.output || '',
-              actualOutput,
-              stderr: res.stderr || '',
-              verdict,
-              error: errorInfo,
-            };
-          });
-
           setRunResult({
             status: 'Success',
-            cases: parsedCases,
+            cases: batchResult.cases,
           });
         }
+        return;
       }
+
+      if (batchResult.cases && batchResult.cases.length > 0) {
+        setRunResult({
+          status: 'Partial',
+          cases: batchResult.cases,
+        });
+      }
+
+      const err = batchResult.error;
+      if (err?.status === 401) {
+        navigate('/login');
+        return;
+      }
+      setApiError(err?.message || 'Execution failed due to server or network error.');
     } catch (err) {
+      if (err?.isCancelled || pageEpochRef.current !== epoch) {
+        return;
+      }
       console.error('Run error:', err);
       if (err.status === 401) {
         navigate('/login');
@@ -589,13 +693,35 @@ export const ProblemPage = () => {
       }
       setApiError(err.message || 'Execution failed due to server or network error.');
     } finally {
-      setRunning(false);
+      if (activeRequestAbortRef.current === controller) {
+        activeRequestAbortRef.current = null;
+      }
+      endAction('run');
+      if (pageEpochRef.current === epoch) {
+        setRunning(false);
+        setRunProgress(null);
+      }
     }
   };
 
   // Handler for Submit button (POST /submissions & GET /submissions/:id)
   const handleSubmit = async () => {
-    if (running || submitting) return;
+    const validation = validateSubmitRequestPayload({
+      problem_id: id,
+      language,
+      source_code: code,
+    });
+    if (!validation.valid) {
+      setApiError(validation.error);
+      setActiveOutputTab('submission');
+      return;
+    }
+
+    if (!tryBeginAction('submit')) return;
+
+    const epoch = pageEpochRef.current;
+    const controller = new AbortController();
+    activeRequestAbortRef.current = controller;
 
     if (outputPanelRef.current && outputPanelRef.current.isCollapsed()) {
       outputPanelRef.current.expand();
@@ -604,31 +730,64 @@ export const ProblemPage = () => {
 
     setSubmitting(true);
     setApiError(null);
+    setUncertainSubmitPending(false);
     setActiveOutputTab('submission');
 
     try {
-      const initialRes = await submissionAPI.submitCode({
-        problem_id: id,
-        source_code: code,
-        language,
-      });
+      const initialRes = await submissionAPI.submitCode(
+        {
+          problem_id: id,
+          source_code: code,
+          language,
+        },
+        { signal: controller.signal }
+      );
+
+      if (pageEpochRef.current !== epoch || controller.signal.aborted) {
+        return;
+      }
 
       if (initialRes && initialRes._id) {
-        const fullSubmission = await submissionAPI.getSubmissionById(initialRes._id);
-        setSubmissionResult(fullSubmission);
+        try {
+          const fullSubmission = await submissionAPI.getSubmissionById(initialRes._id, {
+            signal: controller.signal,
+          });
+          if (pageEpochRef.current !== epoch || controller.signal.aborted) {
+            return;
+          }
+          setSubmissionResult({
+            ...fullSubmission,
+            verdict_detail: initialRes.verdict_detail || fullSubmission.verdict_detail,
+            compile_error: initialRes.compile_error || fullSubmission.compile_error,
+          });
+        } catch {
+          setSubmissionResult(initialRes);
+        }
       } else {
         setSubmissionResult(initialRes);
       }
       fetchSubmissionsList();
     } catch (err) {
+      if (err?.isCancelled || pageEpochRef.current !== epoch) {
+        return;
+      }
       console.error('Submit error:', err);
       if (err.status === 401) {
         navigate('/login');
         return;
       }
+      if (err.status === 504 || err.isTimeout || err.isNetworkError) {
+        setUncertainSubmitPending(true);
+      }
       setApiError(err.message || 'Submission failed due to server or network error.');
     } finally {
-      setSubmitting(false);
+      if (activeRequestAbortRef.current === controller) {
+        activeRequestAbortRef.current = null;
+      }
+      endAction('submit');
+      if (pageEpochRef.current === epoch) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -647,9 +806,10 @@ export const ProblemPage = () => {
       onSubmit,
       running,
       submitting,
+      formatting,
     });
     return () => setActions(null);
-  }, [running, submitting, setActions]);
+  }, [running, submitting, formatting, setActions]);
 
   if (loading) {
     return (
@@ -907,8 +1067,7 @@ export const ProblemPage = () => {
                           </div>
                           <div className="submissions-list">
                             {submissionsList.map((sub) => {
-                              const isAccepted = sub.status === 'Accepted';
-                              const statusClass = isAccepted ? 'verdict-accepted' : `verdict-${(sub.status || '').toLowerCase()}`;
+                              const rowVerdict = getVerdictDisplay(resolveSubmissionVerdict(sub));
 
                               return (
                                 <div
@@ -917,8 +1076,8 @@ export const ProblemPage = () => {
                                   onClick={() => handleSelectSubmissionRow(sub._id)}
                                 >
                                   <div className="submission-row-status">
-                                    <span className={`verdict-tag ${statusClass}`}>
-                                      {sub.status || 'Pending'}
+                                    <span className={`verdict-tag verdict-${rowVerdict.cssKey}`}>
+                                      {rowVerdict.label}
                                     </span>
                                   </div>
                                   <div className="submission-row-lang">
@@ -957,6 +1116,7 @@ export const ProblemPage = () => {
                     className="lang-select"
                     value={language}
                     onChange={handleLanguageChange}
+                    disabled={running || submitting || formatting}
                   >
                     <option value="cpp">C++</option>
                     <option value="c">C</option>
@@ -982,8 +1142,12 @@ export const ProblemPage = () => {
                     type="button"
                     className="btn-format-action"
                     onClick={handleFormat}
-                    disabled={formatting || running || submitting}
-                    title="Format Code"
+                    disabled={formatting || running || submitting || !canFormatLanguage(language)}
+                    title={
+                      canFormatLanguage(language)
+                        ? 'Format Code'
+                        : `Code formatting is not enabled for ${LANG_DISPLAY_NAMES[language] || language} in this environment`
+                    }
                   >
                     <span>{"{ }"}</span>
                   </button>
@@ -1071,9 +1235,24 @@ export const ProblemPage = () => {
 
                   {/* Network / Server Error Banner */}
                   {apiError && (
-                    <div className="alert-banner error" style={{ marginBottom: '0.75rem' }}>
-                      <AlertCircle size={18} />
-                      <span>{apiError}</span>
+                    <div className="alert-banner error" style={{ marginBottom: '0.75rem', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                        <AlertCircle size={18} />
+                        <span>{apiError}</span>
+                      </div>
+                      {uncertainSubmitPending && (
+                        <button
+                          type="button"
+                          className="btn-secondary btn-sm"
+                          onClick={() => {
+                            setActiveLeftTab('submissions');
+                            fetchSubmissionsList();
+                          }}
+                        >
+                          <RefreshCw size={13} />
+                          <span>Refresh Submissions</span>
+                        </button>
+                      )}
                     </div>
                   )}
 
@@ -1150,12 +1329,18 @@ export const ProblemPage = () => {
                   {/* TAB 2: RUN OUTPUT / TEST RESULT */}
                   {activeOutputTab === 'run' && (
                     <>
-                      {running ? (
-                        <div className="output-loading-state">
+                      {running && (
+                        <div className="output-loading-state" style={{ marginBottom: runResult?.cases?.length ? '0.75rem' : 0 }}>
                           <RefreshCw size={22} className="spin-icon text-red" />
-                          <span>Compiling and evaluating test cases...</span>
+                          <span>
+                            {runProgress && runProgress.total > 1
+                              ? `Running test case ${runProgress.current} of ${runProgress.total}...`
+                              : 'Compiling and evaluating test cases...'}
+                          </span>
                         </div>
-                      ) : runResult ? (
+                      )}
+
+                      {runResult ? (
                         <div className="run-result-view">
                           {runResult.status === 'CompileError' ? (
                             <div className="code-output-block error-block">
@@ -1172,24 +1357,35 @@ export const ProblemPage = () => {
                             <div className="sample-results-container">
                               {/* Case Sub-Tabs Bar for Results */}
                               <div className="tc-subtabs-row" style={{ marginBottom: '0.75rem' }}>
-                                {runResult.cases.map((c) => (
-                                  <button
-                                    key={c.id}
-                                    type="button"
-                                    className={`tc-subtab-pill ${activeTestcaseTabId === c.id ? 'active' : ''}`}
-                                    onClick={() => setActiveTestcaseTabId(c.id)}
-                                  >
-                                    <span>{c.name}</span>
-                                    {c.isSample && (
-                                      <span className={`mini-verdict verdict-${c.verdict.toLowerCase()}`}>
-                                        {c.verdict === 'Passed' ? 'Passed' : 'Failed'}
+                                {runResult.cases.map((c) => {
+                                  const pillMeta = getVerdictDisplay(c.verdict);
+                                  const pillClass = c.verdict === 'NotExecuted'
+                                    ? 'verdict-notexecuted'
+                                    : c.verdict === 'Passed'
+                                      ? 'verdict-passed'
+                                      : c.verdict === 'Success' && c.isCustom
+                                        ? 'verdict-output'
+                                        : 'verdict-failed';
+                                  const pillText = c.verdict === 'NotExecuted'
+                                    ? 'Not Run'
+                                    : c.isSample
+                                      ? (c.verdict === 'Passed' ? 'Passed' : pillMeta.label)
+                                      : (c.verdict === 'Success' ? 'Output' : pillMeta.label);
+
+                                  return (
+                                    <button
+                                      key={c.id}
+                                      type="button"
+                                      className={`tc-subtab-pill ${activeTestcaseTabId === c.id ? 'active' : ''}`}
+                                      onClick={() => setActiveTestcaseTabId(c.id)}
+                                    >
+                                      <span>{c.name}</span>
+                                      <span className={`mini-verdict ${pillClass}`}>
+                                        {pillText}
                                       </span>
-                                    )}
-                                    {c.isCustom && (
-                                      <span className="mini-verdict verdict-output">Output</span>
-                                    )}
-                                  </button>
-                                ))}
+                                    </button>
+                                  );
+                                })}
                               </div>
 
                               {/* Selected Case Result Card */}
@@ -1200,7 +1396,12 @@ export const ProblemPage = () => {
                                     <pre className="diff-val-code">{currentResultCase.input || '(empty)'}</pre>
                                   </div>
 
-                                  {currentResultCase.isSample ? (
+                                  {currentResultCase.verdict === 'NotExecuted' ? (
+                                    <div className="diff-item" style={{ marginTop: '0.5rem' }}>
+                                      <span className="diff-lbl">Status:</span>
+                                      <pre className="diff-val-code">Not executed (stopped earlier in batch)</pre>
+                                    </div>
+                                  ) : currentResultCase.isSample ? (
                                     <div className="sample-diff-side-by-side" style={{ marginTop: '0.5rem' }}>
                                       <div className="diff-item">
                                         <span className="diff-lbl">Expected Output:</span>
@@ -1237,34 +1438,39 @@ export const ProblemPage = () => {
                             </div>
                           ) : (
                             /* Single run output fallback */
-                            <>
-                              <div className="run-status-header">
-                                <span className={`status-tag status-${runResult.status?.toLowerCase()}`}>
-                                  {runResult.status === 'Success' ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
-                                  <span>{runResult.status}</span>
-                                </span>
-                              </div>
+                            (() => {
+                              const singleMeta = getVerdictDisplay(runResult.status);
+                              return (
+                                <>
+                                  <div className="run-status-header">
+                                    <span className={`status-tag status-${singleMeta.cssKey}`}>
+                                      {runResult.status === 'Success' ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
+                                      <span>{singleMeta.label}</span>
+                                    </span>
+                                  </div>
 
-                              <div className="code-output-block success-block">
-                                <span className="output-block-label">Program Output (stdout):</span>
-                                <pre className="code-output-text">{runResult.output || '(No stdout output returned)'}</pre>
-                                {runResult.stderr && (
-                                  <>
-                                    <span className="output-block-label text-amber" style={{ marginTop: '0.5rem' }}>Stderr:</span>
-                                    <pre className="code-output-text text-amber">{runResult.stderr}</pre>
-                                  </>
-                                )}
-                              </div>
-                            </>
+                                  <div className="code-output-block success-block">
+                                    <span className="output-block-label">Program Output (stdout):</span>
+                                    <pre className="code-output-text">{runResult.output || runResult.error || '(No stdout output returned)'}</pre>
+                                    {runResult.stderr && (
+                                      <>
+                                        <span className="output-block-label text-amber" style={{ marginTop: '0.5rem' }}>Stderr:</span>
+                                        <pre className="code-output-text text-amber">{runResult.stderr}</pre>
+                                      </>
+                                    )}
+                                  </div>
+                                </>
+                              );
+                            })()
                           )}
                         </div>
-                      ) : (
+                      ) : !running ? (
                         <div className="output-placeholder-state">
                           <span className="output-placeholder-text">
                             Click "Run" to execute your solution against test cases.
                           </span>
                         </div>
-                      )}
+                      ) : null}
                     </>
                   )}
 

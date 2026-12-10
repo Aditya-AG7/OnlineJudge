@@ -105,7 +105,7 @@ export const Navbar = () => {
               className="btn-run-action"
               type="button"
               onClick={actions?.onRun}
-              disabled={!actions || actions.running || actions.submitting}
+              disabled={!actions || actions.running || actions.submitting || actions.formatting}
             >
               {actions?.running ? (
                 <>
@@ -124,7 +124,7 @@ export const Navbar = () => {
               className="btn-submit-action"
               type="button"
               onClick={actions?.onSubmit}
-              disabled={!actions || actions.running || actions.submitting}
+              disabled={!actions || actions.running || actions.submitting || actions.formatting}
             >
               {actions?.submitting ? (
                 <>

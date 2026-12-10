@@ -13,6 +13,7 @@ export function ProblemActionsProvider({ children }) {
         prev &&
         prev.running === newActions.running &&
         prev.submitting === newActions.submitting &&
+        prev.formatting === newActions.formatting &&
         prev.onRun === newActions.onRun &&
         prev.onSubmit === newActions.onSubmit
       ) {
