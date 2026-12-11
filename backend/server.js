@@ -35,6 +35,7 @@ function createCorsOptions(allowedOrigins) {
     },
     credentials: false,
     allowedHeaders: ['Content-Type', 'Authorization'],
+    exposedHeaders: ['Retry-After'],
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   };
 }
@@ -87,10 +88,10 @@ function createApp(options = {}) {
   app.disable('x-powered-by');
 
   // 1. Proxy trust configured before any rate limiters:
-  // Production sets trust proxy = 1 exclusively for the single Caddy reverse proxy
-  // on an isolated Docker network where direct external access to Express is blocked.
-  if (config.trustProxyHops) {
-    app.set('trust proxy', config.trustProxyHops);
+  // Production trusts only the explicitly configured Caddy reverse proxy peer IP(s)
+  // so peers on runner-internal or loopback cannot spoof X-Forwarded-For.
+  if (config.trustProxy) {
+    app.set('trust proxy', config.trustProxy);
   }
 
   // 2. Health probe is unauthenticated and exempt from CORS/rate limiting

@@ -139,6 +139,7 @@ test('Phase 10.2 Runner Client, Admission Control & Execution Integration', asyn
       MONGO_URI: 'mongodb+srv://u:p@cluster/db',
       JWT_SECRET: TEST_SECRET,
       FRONTEND_URL: 'https://oj.vercel.app',
+      TRUSTED_PROXY_IPS: '172.30.240.10',
       EXECUTION_ENABLED: 'false',
     });
     assert.equal(disabledCfg.runnerConfig.enabled, false);

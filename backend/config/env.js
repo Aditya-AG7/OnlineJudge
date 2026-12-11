@@ -1,3 +1,5 @@
+const net = require('node:net');
+
 const DEFAULT_DEV_FRONTEND_ORIGINS = ['http://localhost:3000'];
 
 const WEAK_JWT_SECRETS = new Set([
@@ -276,6 +278,44 @@ function validateRunnerApiSecret(secret, { isProduction, executionEnabled }) {
   return trimmed;
 }
 
+function parseTrustedProxyIps(rawValue, { isProduction }) {
+  if (rawValue === undefined || rawValue === null || String(rawValue).trim() === '') {
+    if (isProduction) {
+      throw new Error(
+        'Missing required configuration: TRUSTED_PROXY_IPS must be set in production to exact trusted proxy IP(s)'
+      );
+    }
+    return [];
+  }
+
+  const parts = String(rawValue)
+    .split(',')
+    .map((item) => item.trim());
+
+  if (parts.some((item) => item.length === 0)) {
+    throw new Error('Invalid configuration: TRUSTED_PROXY_IPS contains an empty IP entry');
+  }
+
+  const ips = [];
+  for (const item of parts) {
+    if (item.includes('/') || item.includes('*') || net.isIP(item) === 0) {
+      throw new Error(
+        `Invalid configuration: TRUSTED_PROXY_IPS entry "${item}" must be an exact IPv4 or IPv6 address`
+      );
+    }
+    if (item === '0.0.0.0' || item === '::') {
+      throw new Error(
+        `Invalid configuration: TRUSTED_PROXY_IPS entry "${item}" cannot be an unspecified address`
+      );
+    }
+    if (!ips.includes(item)) {
+      ips.push(item);
+    }
+  }
+
+  return ips;
+}
+
 function loadAndValidateConfig(env = process.env, { requireMongoUri = true, requireRunnerConfig = true } = {}) {
   const nodeEnv = env.NODE_ENV || 'development';
   const isProduction = nodeEnv === 'production';
@@ -384,6 +424,8 @@ function loadAndValidateConfig(env = process.env, { requireMongoUri = true, requ
     recoveryCooldownMs: DEFAULT_RUNNER_CONFIG.recoveryCooldownMs,
   };
 
+  const trustedProxyIps = parseTrustedProxyIps(env.TRUSTED_PROXY_IPS, { isProduction });
+
   const rateLimits = {
     generalWindowMs: parsePositiveIntEnv(
       env.RATE_LIMIT_GENERAL_WINDOW_MS,
@@ -458,7 +500,8 @@ function loadAndValidateConfig(env = process.env, { requireMongoUri = true, requ
     bodyLimits,
     formatConfig,
     runnerConfig,
-    trustProxyHops: isProduction ? 1 : false,
+    trustedProxyIps,
+    trustProxy: trustedProxyIps.length > 0 ? trustedProxyIps : false,
     rateLimits,
   };
 }
@@ -476,6 +519,7 @@ module.exports = {
   parseAllowedOrigins,
   parseBodyLimit,
   parseBooleanEnv,
+  parseTrustedProxyIps,
   validateJwtSecret,
   validateMongoUri,
   validateRunnerBaseUrl,

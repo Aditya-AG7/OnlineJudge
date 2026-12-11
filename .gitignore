@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+deploy/*.prod.env
+!deploy/*.prod.env.example
+node_modules/
+dist/
+coverage/
+logs/
+tmp/

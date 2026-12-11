@@ -1,0 +1,71 @@
+# Production Dockerfile for Online Judge Secure Execution Runner
+# Preserves Google nsjail v3.4, Ubuntu 24.04 base, all 5 language toolchains,
+# rootfs layout, seccomp Kafel policies, and cgroups v2 / startup cleanup support,
+# while omitting runner tests and using direct node PID invocation.
+FROM ubuntu:24.04 AS nsjail-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    autoconf \
+    bison \
+    ca-certificates \
+    flex \
+    g++ \
+    gcc \
+    git \
+    libnl-route-3-dev \
+    libprotobuf-dev \
+    libtool \
+    make \
+    pkg-config \
+    protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --branch 3.4 --recurse-submodules https://github.com/google/nsjail.git /nsjail \
+    && make -C /nsjail -j"$(nproc)"
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV NODE_ENV=production
+ENV PORT=8080
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    g++ \
+    gcc \
+    gnupg \
+    libc6 \
+    libnl-route-3-200 \
+    libprotobuf32t64 \
+    libstdc++6 \
+    openjdk-17-jdk \
+    python3 \
+    && mkdir -p /etc/apt/keyrings \
+    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" > /etc/apt/sources.list.d/nodesource.list \
+    && apt-get update && apt-get install -y --no-install-recommends nodejs \
+    && apt-get purge -y --auto-remove curl gnupg \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=nsjail-builder /nsjail/nsjail /usr/local/bin/nsjail
+
+WORKDIR /opt/onlinejudge/runner
+
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+
+COPY server.js ./
+COPY src ./src
+COPY config ./config
+COPY scripts/build-rootfs.sh ./scripts/build-rootfs.sh
+
+RUN chmod +x /opt/onlinejudge/runner/scripts/build-rootfs.sh \
+    && /opt/onlinejudge/runner/scripts/build-rootfs.sh \
+    && chmod 0700 /opt/onlinejudge/runner
+
+EXPOSE 8080
+
+CMD ["node", "server.js"]

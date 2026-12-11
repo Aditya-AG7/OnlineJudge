@@ -168,17 +168,44 @@ test('Phase 10.1 Backend Hardening Suite', async (t) => {
       /FORMAT_ENABLE_NATIVE/
     );
 
-    // Production defaults disable native and python formatters
+    // Missing or invalid TRUSTED_PROXY_IPS fails startup in production
+    assert.throws(
+      () => loadAndValidateConfig({
+        NODE_ENV: 'production',
+        MONGO_URI: 'mongodb+srv://u:p@cluster/db',
+        JWT_SECRET: TEST_SECRET,
+        FRONTEND_URL: 'https://oj.vercel.app',
+        RUNNER_API_SECRET: TEST_SECRET,
+      }),
+      /TRUSTED_PROXY_IPS/
+    );
+    for (const badProxy of ['172.30.240.0/24', 'loopback', 'true', '*', '0.0.0.0', '::', 'not-an-ip', '172.30.240.10,']) {
+      assert.throws(
+        () => loadAndValidateConfig({
+          NODE_ENV: 'production',
+          MONGO_URI: 'mongodb+srv://u:p@cluster/db',
+          JWT_SECRET: TEST_SECRET,
+          FRONTEND_URL: 'https://oj.vercel.app',
+          RUNNER_API_SECRET: TEST_SECRET,
+          TRUSTED_PROXY_IPS: badProxy,
+        }),
+        /TRUSTED_PROXY_IPS/
+      );
+    }
+
+    // Production defaults disable native and python formatters and bind configured trusted proxy IP
     const prodConfig = loadAndValidateConfig({
       NODE_ENV: 'production',
       MONGO_URI: 'mongodb+srv://u:p@cluster/db',
       JWT_SECRET: TEST_SECRET,
       FRONTEND_URL: 'https://oj.vercel.app/',
       RUNNER_API_SECRET: TEST_SECRET,
+      TRUSTED_PROXY_IPS: '172.30.240.10',
     });
     assert.equal(prodConfig.formatConfig.enableNative, false);
     assert.equal(prodConfig.formatConfig.enablePython, false);
     assert.equal(prodConfig.formatConfig.maxConcurrentJobs, 1);
+    assert.deepEqual(prodConfig.trustProxy, ['172.30.240.10']);
 
     let listened = false;
     await assert.rejects(
@@ -200,9 +227,10 @@ test('Phase 10.1 Backend Hardening Suite', async (t) => {
       JWT_SECRET: TEST_SECRET,
       FRONTEND_URL: 'https://online-judge.vercel.app/',
       RUNNER_API_SECRET: TEST_SECRET,
+      TRUSTED_PROXY_IPS: '172.30.240.10',
     });
     assert.deepEqual(prodConfig.allowedOrigins, ['https://online-judge.vercel.app']);
-    assert.equal(prodConfig.trustProxyHops, 1);
+    assert.deepEqual(prodConfig.trustProxy, ['172.30.240.10']);
 
     const prodApp = createApp({ config: prodConfig, isDBConnected: () => true });
     await withServer(prodApp, async (baseUrl) => {
@@ -223,6 +251,7 @@ test('Phase 10.1 Backend Hardening Suite', async (t) => {
       });
       assert.equal(allowed.headers.get('access-control-allow-origin'), 'https://online-judge.vercel.app');
       assert.equal(allowed.headers.get('access-control-allow-credentials'), null);
+      assert.equal(allowed.headers.get('access-control-expose-headers'), 'Retry-After');
 
       const denied = await fetch(`${baseUrl}/profile`, {
         headers: { Origin: 'https://evil.example.com' },
@@ -231,16 +260,132 @@ test('Phase 10.1 Backend Hardening Suite', async (t) => {
       assert.equal(denied.headers.get('access-control-allow-origin'), null);
     });
 
+    const retryConfig = {
+      ...prodConfig,
+      rateLimits: {
+        ...prodConfig.rateLimits,
+        authMax: 1,
+      },
+    };
+    const retryApp = createApp({ config: retryConfig, isDBConnected: () => true });
+    await withServer(retryApp, async (baseUrl) => {
+      await fetch(`${baseUrl}/login`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://online-judge.vercel.app',
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      });
+      const throttled = await fetch(`${baseUrl}/login`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://online-judge.vercel.app',
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      });
+      assert.equal(throttled.status, 429);
+      assert.equal(throttled.headers.get('access-control-allow-origin'), 'https://online-judge.vercel.app');
+      assert.equal(throttled.headers.get('access-control-expose-headers'), 'Retry-After');
+      assert.ok(throttled.headers.get('retry-after'));
+    });
+
     const devConfig = loadAndValidateConfig(
       { NODE_ENV: 'development', JWT_SECRET: TEST_SECRET },
       { requireMongoUri: false, requireRunnerConfig: false }
     );
+    assert.equal(devConfig.trustProxy, false);
     const devApp = createApp({ config: devConfig, isDBConnected: () => true });
     await withServer(devApp, async (baseUrl) => {
       const devAllowed = await fetch(`${baseUrl}/profile`, {
         headers: { Origin: 'http://localhost:3000' },
       });
       assert.equal(devAllowed.headers.get('access-control-allow-origin'), 'http://localhost:3000');
+    });
+  });
+
+  await t.test('Peer-specific proxy trust honors X-Forwarded-For only from configured proxy IP and blocks untrusted spoofing', async () => {
+    const trustedLoopbackConfig = loadAndValidateConfig({
+      NODE_ENV: 'production',
+      MONGO_URI: 'mongodb+srv://u:p@cluster/db',
+      JWT_SECRET: TEST_SECRET,
+      FRONTEND_URL: 'https://online-judge.vercel.app',
+      RUNNER_API_SECRET: TEST_SECRET,
+      TRUSTED_PROXY_IPS: '127.0.0.1',
+      RATE_LIMIT_AUTH_MAX: '1',
+      RATE_LIMIT_GENERAL_MAX: '100',
+    });
+    const trustedApp = createApp({ config: trustedLoopbackConfig, isDBConnected: () => true });
+
+    await withServer(trustedApp, async (baseUrl) => {
+      const clientA1 = await fetch(`${baseUrl}/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '203.0.113.10',
+        },
+        body: '{}',
+      });
+      assert.notEqual(clientA1.status, 429);
+
+      // Different forwarded IP from trusted proxy peer uses independent rate-limit bucket
+      const clientB1 = await fetch(`${baseUrl}/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '203.0.113.11',
+        },
+        body: '{}',
+      });
+      assert.notEqual(clientB1.status, 429);
+
+      // Same forwarded IP 203.0.113.10 hits limit
+      const clientA2 = await fetch(`${baseUrl}/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '203.0.113.10',
+        },
+        body: '{}',
+      });
+      assert.equal(clientA2.status, 429);
+    });
+
+    // When configured proxy is Caddy (172.30.240.10), direct requests from 127.0.0.1 are untrusted
+    const caddyOnlyConfig = loadAndValidateConfig({
+      NODE_ENV: 'production',
+      MONGO_URI: 'mongodb+srv://u:p@cluster/db',
+      JWT_SECRET: TEST_SECRET,
+      FRONTEND_URL: 'https://online-judge.vercel.app',
+      RUNNER_API_SECRET: TEST_SECRET,
+      TRUSTED_PROXY_IPS: '172.30.240.10',
+      RATE_LIMIT_AUTH_MAX: '1',
+      RATE_LIMIT_GENERAL_MAX: '100',
+    });
+    const strictApp = createApp({ config: caddyOnlyConfig, isDBConnected: () => true });
+
+    await withServer(strictApp, async (baseUrl) => {
+      const spoof1 = await fetch(`${baseUrl}/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '198.51.100.1',
+        },
+        body: '{}',
+      });
+      assert.notEqual(spoof1.status, 429);
+
+      // Changing X-Forwarded-For does NOT bypass IP rate limit because direct peer 127.0.0.1 is untrusted
+      const spoof2 = await fetch(`${baseUrl}/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '198.51.100.2',
+        },
+        body: '{}',
+      });
+      assert.equal(spoof2.status, 429);
     });
   });
 
@@ -495,6 +640,7 @@ test('Phase 10.1 Backend Hardening Suite', async (t) => {
       JWT_SECRET: TEST_SECRET,
       FRONTEND_URL: 'https://oj.vercel.app',
       RUNNER_API_SECRET: TEST_SECRET,
+      TRUSTED_PROXY_IPS: '172.30.240.10',
     });
     const prodApp = createApp({ config: prodConfig, isDBConnected: () => true });
     const userToken = jwt.sign({ id: 'fmt-user-1', username: 'fmtuser', type: 'user' }, TEST_SECRET);

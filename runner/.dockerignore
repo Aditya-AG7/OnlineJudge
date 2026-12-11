@@ -1,4 +1,13 @@
-node_modules
-npm-debug.log
-.env
 .git
+.gitignore
+.env
+.env.*
+!.env.example
+node_modules
+npm-debug.log*
+coverage
+logs
+tmp
+Dockerfile
+Dockerfile.prod
+*.md

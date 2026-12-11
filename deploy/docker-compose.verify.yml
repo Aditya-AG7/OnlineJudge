@@ -1,0 +1,7 @@
+# Private Phase 11.1 verification override (NEVER use for public production deployment).
+# Publishes ONLY the backend on the Azure VM loopback interface for SSH tunnel testing:
+#   docker compose --env-file deploy/compose.prod.env -f docker-compose.prod.yml -f deploy/docker-compose.verify.yml up -d backend runner
+services:
+  backend:
+    ports:
+      - "127.0.0.1:5000:5000"

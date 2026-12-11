@@ -1,0 +1,27 @@
+# Production Dockerfile for Online Judge Express backend
+# Uses Debian Bookworm slim (glibc) on Node 22 LTS for bcrypt prebuild and MongoDB Atlas SRV DNS compatibility,
+# with all user-code compilers, formatters, and devDependencies removed.
+FROM node:22-bookworm-slim
+
+ENV NODE_ENV=production
+ENV PORT=5000
+
+WORKDIR /app
+
+COPY --chown=node:node package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+
+COPY --chown=node:node server.js ./
+COPY --chown=node:node config ./config
+COPY --chown=node:node controllers ./controllers
+COPY --chown=node:node middleware ./middleware
+COPY --chown=node:node models ./models
+COPY --chown=node:node routes ./routes
+COPY --chown=node:node services ./services
+COPY --chown=node:node workers ./workers
+
+USER node
+
+EXPOSE 5000
+
+CMD ["node", "server.js"]

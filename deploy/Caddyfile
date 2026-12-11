@@ -1,0 +1,19 @@
+{
+	admin off
+}
+
+{$API_DOMAIN} {
+	# CORS headers are intentionally NOT added by Caddy.
+	# Express enforces the exact FRONTEND_URL origin allowlist and exposes Retry-After.
+	request_body {
+		max_size 6MB
+	}
+
+	reverse_proxy backend:5000 {
+		transport http {
+			dial_timeout 10s
+			response_header_timeout 240s
+		}
+		header_up X-Real-IP {remote_host}
+	}
+}
