@@ -182,3 +182,99 @@ docker system df
 - No unexplained execution timeouts under normal VM CPU credit levels (record `cpu.stat` `nr_throttled` / `throttled_usec`).
 - All 5 languages (`c`, `cpp`, `python`, `java`, `javascript`) compile and pass end-to-end Run & Submit checks cleanly (if Java or another runtime threatens host stability at 836 MiB RAM, keep it disabled before opening public traffic).
 - Host retains sufficient free/available operational RAM headroom (not thrashing swap) and measured peaks yield justified container-level `mem_limit` / `cpus` values to add back into `docker-compose.prod.yml` before public launch.
+
+---
+
+## 7. Production Image Build & GHCR Publishing Pipeline (Phase 11.1.2)
+
+Because the Azure VM has ~836 MiB usable physical RAM, production `linux/amd64` images are built off-host in GitHub Actions via [`.github/workflows/build-production.yml`](../.github/workflows/build-production.yml) and published to **GitHub Container Registry (`ghcr.io`)**. The workflow is **build-and-publish only**; it never connects to or deploys to Azure.
+
+### Trigger Conditions & Modes
+- **Automatic push build (`push` on `release/v1.0`)**:
+  - Runs automatically on pushes to `release/v1.0`, skipping documentation-only commits (`**/*.md`, `docs/**`).
+  - Runs in **`strict`** mode: if Linux sandbox runtime verification fails for any reason (`environment_restriction`, `application_defect`, or `unknown`), image publication is blocked.
+  - Because `.github/workflows/build-production.yml` is introduced on `release/v1.0`, initial verification relies on this automatic `strict` push trigger.
+- **Manual build (`workflow_dispatch`)**:
+  - **GitHub default-branch requirement**: GitHub Actions only enables `workflow_dispatch` in the UI/API once the workflow file exists on the repository's **default branch** (typically `main`). While the workflow exists only on `release/v1.0`, manual `workflow_dispatch` is **not** immediately triggerable; if the initial `strict` push run is blocked by a confirmed hosted-runner `environment_restriction`, report this default-branch dispatch constraint so the repository owner can approve a narrowly scoped resolution (without merging unapproved changes into `main`).
+  - Once `workflow_dispatch` is available, it runs regardless of path filters and exposes `publish_mode`:
+    - `strict` (default): blocks publishing unless all tests, builds, image-content checks, and Linux runtime sandbox tests pass.
+    - `build-only-unverified`: allows publishing **private verification images** (`<commit-sha>-unverified`) **only** when an independent bounded environment preflight in `runner-linux-runtime` confirms a hosted-runner `environment_restriction` (and never when `failure_classification` is `application_defect` or `unknown`). Application unit tests, lint, frontend production build, image builds, and image-content verification are **never** bypassed. Images published in this mode are explicitly flagged as requiring Linux/Azure runtime verification before public deployment.
+
+### Job Pipeline, Permissions & Cost Controls
+1. **`regression-tests`**: Installs `frontend`, `backend`, and `runner` dependencies with `npm ci` (cached on Node.js 22), runs `frontend test`, `frontend run lint`, `VITE_API_URL=https://api.example.com npm --prefix frontend run build`, `backend test`, and `runner test`.
+2. **`build-and-verify-backend`** & **`build-and-verify-runner`** (parallel after `regression-tests`): Build `linux/amd64` images via Docker Buildx with separate GHA build-cache scopes (`scope=backend` and `scope=runner`, `mode=max`), verify image contents/entrypoints/toolchains/absence of secrets, and export the exact verified images as short-lived (1-day) workflow artifacts so `publish` never rebuilds unverified images.
+3. **`runner-linux-runtime`**: Loads the verified runner image, confirms the loaded Image ID matches `build-and-verify-runner`, and runs a bounded environment preflight (`cgroups v2`, `--cgroupns=private`, `mount -o remount,rw /sys/fs/cgroup`, `cpu`/`memory`/`pids` controller delegation, and a standalone `nsjail` namespace probe) under production capabilities and default Docker AppArmor/seccomp. Only if the preflight passes does it run production-equivalent container startup, authenticated `/api/v1/status`, `src/healthcheck.js`, all 5 language executions, `CompileError`, timeout, job cleanup, and all 6 `runner/tests/*-smoke-test.sh` scripts. Failures are classified strictly as `environment_restriction` (preflight-confirmed), `application_defect`, or `unknown` (default).
+4. **`publish`**: Uses `GITHUB_TOKEN` with `packages: write` scoped strictly to this job (all other jobs have `contents: read` only). Verifies loaded Image IDs, checks GHCR for existing tag conflicts **before** pushing either image, pushes the release pair, verifies each remote manifest and digest directly from GHCR against the verified Image ID, reports partial or unverified pair states without deleting remote tags/packages, and prints digest-pinned `BACKEND_IMAGE` / `RUNNER_IMAGE` references.
+
+> [!NOTE]
+> **GitHub Actions & GHCR Usage Allowances**
+> Standard `ubuntu-24.04` GitHub-hosted runners are used with bounded timeouts, separate Buildx cache scopes, and 1-day artifact retention. On private repositories, GitHub Actions runner minutes, artifact storage, build cache storage, and GHCR storage/data transfer are subject to account-dependent allowances and billing quotas — do not assume unlimited free private-repository usage or enable paid infrastructure/visibility changes automatically.
+
+### Required GitHub Repository Settings
+1. **Actions enabled**: `Settings -> Actions -> General -> Actions permissions` must allow repository/GitHub-owned actions (or the SHA-pinned `actions/*` and `docker/*` actions used in the workflow).
+2. **Workflow `GITHUB_TOKEN` permissions**: Under `Settings -> Actions -> General -> Workflow permissions`, keep the default minimal setting or allow explicit workflow `permissions:` blocks so the `publish` job can exercise `packages: write` via `GITHUB_TOKEN` (no PAT or Azure/SSH credentials required).
+3. **Linked repository access (if packages remain private)**: In GitHub Packages settings for both `<repo>-backend` and `<repo>-runner`, verify the repository is linked with appropriate read/write access.
+
+### GHCR Image Naming, Tags & Digest Strategy
+- Repository names are normalized to lowercase from the GitHub repository owner and name:
+  - `ghcr.io/<owner>/<repository>-backend`
+  - `ghcr.io/<owner>/<repository>-runner`
+- **Tags**:
+  - Runtime-verified builds publish with the full 40-character Git commit SHA: `:<git-sha>`.
+  - Manual `build-only-unverified` builds publish with `:<git-sha>-unverified`.
+  - Mutable `:latest` tags are never used.
+  - Re-running on the same commit SHA detects existing remote tags: identical image content is preserved without overwriting, and differing content triggers an explicit conflict failure without overwriting the tag.
+- **OCI labels**: Images include `org.opencontainers.image.source`, `org.opencontainers.image.revision`, `org.opencontainers.image.created`, `org.opencontainers.image.version`, `org.opencontainers.image.title`, and `org.opencontainers.image.description`.
+
+### Inspecting Workflow Logs & Retrieving Image References
+1. Open **GitHub -> Actions -> Production Image Build and Publish** and select the target workflow run (or run `gh run list --workflow=build-production.yml` and `gh run view <run-id>`).
+2. Inspect each job's logs — in particular `runner-linux-runtime` (to confirm whether hosted-runner sandbox verification passed or hit an environment restriction) and `publish`.
+3. Copy the exact digest-pinned lines from the **`publish` job Summary** (or logs):
+   ```text
+   BACKEND_IMAGE=ghcr.io/<owner>/<repository>-backend@sha256:<digest>
+   RUNNER_IMAGE=ghcr.io/<owner>/<repository>-runner@sha256:<digest>
+   ```
+
+### Inspecting Package Visibility (Public vs. Private)
+1. On GitHub, navigate to your user/organization **Packages** tab (or the **Packages** sidebar on the repository home page) and open `<repository>-backend` and `<repository>-runner`.
+2. Open **Package settings** to check whether each package is **Private** or **Public**:
+   - **Private packages** (recommended during Phase 11.1 verification and mandatory for `-unverified` builds): require read-only registry authentication from the Azure VM before `docker pull` and count against private account storage/transfer quotas.
+   - **Public packages**: allow unauthenticated pulls from the Azure VM, but make image layers readable to anyone on the internet. Only make packages public deliberately after confirming zero secrets exist in any layer and runtime verification is complete. (Never automate changing package visibility in CI.)
+
+### Authenticating the Azure VM for Private GHCR Pulls (Least-Privilege)
+If the GHCR packages are **private**, authenticate Docker on the Azure VM using a dedicated **read-only** Personal Access Token (`read:packages` scope **only** — no `write:packages`, `repo`, or `admin` scopes):
+1. Generate the read-only `read:packages` token in GitHub Settings -> Developer settings (for an account with read access to the private packages) without saving it into git or `.env` files.
+2. On the Azure VM, log in interactively via stdin so the token never appears in shell arguments, process lists, or command history:
+   ```bash
+   printf '%s' "Enter GHCR read-only token: " >&2
+   IFS= read -rs GHCR_READ_TOKEN
+   printf '\n' >&2
+   printf '%s\n' "$GHCR_READ_TOKEN" | docker login ghcr.io -u <github-username> --password-stdin
+   unset GHCR_READ_TOKEN
+   chmod 600 ~/.docker/config.json
+   ```
+
+### Pulling, Verifying & Configuring Pinned Images on the Azure VM
+1. Populate `deploy/compose.prod.env` on the Azure VM (never commit this file) using the exact `@sha256:` references from the workflow summary:
+   ```bash
+   BACKEND_IMAGE=ghcr.io/<owner>/<repository>-backend@sha256:<backend-digest>
+   RUNNER_IMAGE=ghcr.io/<owner>/<repository>-runner@sha256:<runner-digest>
+   ```
+2. Pull the digest-pinned images cleanly onto the Azure VM:
+   ```bash
+   docker compose --env-file deploy/compose.prod.env -f docker-compose.prod.yml pull backend runner
+   ```
+   *(Or pull explicitly via `docker pull "$BACKEND_IMAGE"` and `docker pull "$RUNNER_IMAGE"`.)*
+3. Confirm both pulled images target `linux/amd64`:
+   ```bash
+   set -a && . ./deploy/compose.prod.env && set +a
+   docker image inspect "$BACKEND_IMAGE" --format '{{.Os}}/{{.Architecture}}'
+   docker image inspect "$RUNNER_IMAGE" --format '{{.Os}}/{{.Architecture}}'
+   # Expected for both: linux/amd64
+   ```
+4. Verify the pulled image digests match the workflow summary:
+   ```bash
+   docker image inspect "$BACKEND_IMAGE" --format '{{json .RepoDigests}}'
+   docker image inspect "$RUNNER_IMAGE" --format '{{json .RepoDigests}}'
+   ```
+5. Proceed to **Section 5 (Phase 11.1 Private Azure Verification)** and **Section 6 (Benchmarking Plan)**. **Azure VM runtime verification remains mandatory regardless of GitHub Actions results.**
