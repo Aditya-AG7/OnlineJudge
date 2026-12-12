@@ -454,6 +454,8 @@ jobs:
       runtime_verified: ${{ steps.runtime.outputs.runtime_verified }}
       failure_classification: ${{ steps.runtime.outputs.failure_classification }}
       failure_reason: ${{ steps.runtime.outputs.failure_reason }}
+      failed_preflight_op: ${{ steps.runtime.outputs.failed_preflight_op }}
+      remount_restriction_confirmed: ${{ steps.runtime.outputs.remount_restriction_confirmed }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -497,6 +499,7 @@ jobs:
           PREFLIGHT_PASSED="false"
           PREFLIGHT_RC=0
           FAILED_OP=""
+          REMOUNT_RESTRICTION_CONFIRMED="false"
           CLASSIFICATION="unknown"
           REASON=""
 
@@ -512,15 +515,29 @@ jobs:
           classify_preflight_failure() {
             local failed_op="$1"
             local preflight_log="$2"
+            local preflight_rc="${3:-1}"
             CLASSIFICATION="unknown"
+            REMOUNT_RESTRICTION_CONFIRMED="false"
+
+            if [ "$preflight_rc" -eq 0 ]; then
+              return 0
+            fi
 
             case "$failed_op" in
+              "Remounting private cgroup filesystem")
+                if grep -Fq "mount: /sys/fs/cgroup: cannot remount cgroup read-write, is write-protected." "$preflight_log"; then
+                  CLASSIFICATION="environment_restriction"
+                  REMOUNT_RESTRICTION_CONFIRMED="true"
+                elif grep -qiE 'Operation not permitted|Permission denied|Read-only file system' "$preflight_log"; then
+                  CLASSIFICATION="environment_restriction"
+                fi
+                ;;
               "Checking cgroups v2 filesystem"|"Checking cgroup namespace"|"Checking required controllers"|"Verifying delegated controllers")
                 if grep -qiE 'cgroup2fs|cgroup\.controllers|/proc/self/cgroup|fstype=' "$preflight_log"; then
                   CLASSIFICATION="environment_restriction"
                 fi
                 ;;
-              "Remounting private cgroup filesystem"|"Creating daemon cgroup"|"Migrating processes into daemon cgroup"|"Enabling subtree controllers"|"Creating jobs cgroup"|"Removing test jobs cgroup")
+              "Creating daemon cgroup"|"Migrating processes into daemon cgroup"|"Enabling subtree controllers"|"Creating jobs cgroup"|"Removing test jobs cgroup")
                 if grep -qiE 'Operation not permitted|Permission denied|Read-only file system|Device or resource busy|Invalid argument' "$preflight_log"; then
                   CLASSIFICATION="environment_restriction"
                 fi
@@ -676,9 +693,9 @@ jobs:
             if [ -z "$FAILED_OP" ]; then
               FAILED_OP="Docker container startup"
             fi
-            classify_preflight_failure "$FAILED_OP" "$PREFLIGHT_LOG"
+            classify_preflight_failure "$FAILED_OP" "$PREFLIGHT_LOG" "$PREFLIGHT_RC"
             REASON="Preflight failed during '${FAILED_OP}' with exit status ${PREFLIGHT_RC}"
-            log "ERROR: ${REASON} (classification=${CLASSIFICATION})"
+            log "ERROR: ${REASON} (classification=${CLASSIFICATION}, remount_restriction_confirmed=${REMOUNT_RESTRICTION_CONFIRMED})"
           fi
 
           if [ "$PREFLIGHT_PASSED" = "true" ]; then
@@ -908,6 +925,8 @@ jobs:
           echo "runtime_verified=${RUNTIME_VERIFIED}" >> "$GITHUB_OUTPUT"
           echo "failure_classification=${CLASSIFICATION}" >> "$GITHUB_OUTPUT"
           echo "failure_reason=${REASON}" >> "$GITHUB_OUTPUT"
+          echo "failed_preflight_op=${FAILED_OP}" >> "$GITHUB_OUTPUT"
+          echo "remount_restriction_confirmed=${REMOUNT_RESTRICTION_CONFIRMED}" >> "$GITHUB_OUTPUT"
 
           if [ "$RUNTIME_VERIFIED" = "true" ]; then
             {
@@ -977,6 +996,18 @@ jobs:
           github.event_name == 'workflow_dispatch' &&
           inputs.publish_mode == 'build-only-unverified' &&
           needs.runner-linux-runtime.outputs.failure_classification == 'environment_restriction'
+        ) ||
+        (
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/release/v1.0' &&
+          github.repository == 'Aditya-AG7/OnlineJudge' &&
+          !github.event.repository.fork &&
+          contains(github.event.head_commit.message, '[publish-unverified]') &&
+          needs.runner-linux-runtime.result == 'failure' &&
+          needs.runner-linux-runtime.outputs.runtime_verified == 'false' &&
+          needs.runner-linux-runtime.outputs.failure_classification == 'environment_restriction' &&
+          needs.runner-linux-runtime.outputs.failed_preflight_op == 'Remounting private cgroup filesystem' &&
+          needs.runner-linux-runtime.outputs.remount_restriction_confirmed == 'true'
         )
       )
     runs-on: ubuntu-24.04
@@ -1177,10 +1208,15 @@ jobs:
             if [ "$RUNTIME_VERIFIED" = "true" ]; then
               echo "### Production Images Published to GHCR"
             else
-              echo "### PRIVATE VERIFICATION IMAGES PUBLISHED (LINUX RUNTIME VERIFICATION INCOMPLETE)"
+              echo "### BUILD-ONLY UNVERIFIED IMAGES"
               echo ""
               echo "> [!WARNING]"
-              echo "> Published via manual \`build-only-unverified\` mode after hosted-runner sandbox restrictions blocked Linux runtime verification. **DO NOT deploy publicly.** Azure VM runtime verification is mandatory."
+              echo "> **BUILD-ONLY UNVERIFIED IMAGES**"
+              echo ">"
+              echo "> GitHub-hosted runtime verification was blocked by a write-protected private cgroup filesystem."
+              echo ">"
+              echo "> These images are authorized only for private Azure verification."
+              echo "> Public deployment is not approved."
             fi
             echo ""
             echo "Tag: \`${IMAGE_TAG}\`"
