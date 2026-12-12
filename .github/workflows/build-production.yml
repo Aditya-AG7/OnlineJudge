@@ -483,12 +483,20 @@ jobs:
         env:
           RUNNER_IMAGE_REF: ${{ needs.build-and-verify-runner.outputs.image_name }}:${{ github.sha }}
         run: |
+          # Outer script intentionally uses `set -uo pipefail` (errexit disabled) so failures still emit outputs and $GITHUB_STEP_SUMMARY.
           set -uo pipefail
+
+          ERREXIT_WAS_SET=0
+          case "$-" in
+            *e*) ERREXIT_WAS_SET=1 ;;
+          esac
 
           LOG_FILE="/tmp/runner-runtime-verify.log"
           : > "$LOG_FILE"
           RUNTIME_VERIFIED="false"
           PREFLIGHT_PASSED="false"
+          PREFLIGHT_RC=0
+          FAILED_OP=""
           CLASSIFICATION="unknown"
           REASON=""
 
@@ -499,6 +507,35 @@ jobs:
 
           log() {
             echo "$*" | tee -a "$LOG_FILE"
+          }
+
+          classify_preflight_failure() {
+            local failed_op="$1"
+            local preflight_log="$2"
+            CLASSIFICATION="unknown"
+
+            case "$failed_op" in
+              "Checking cgroups v2 filesystem"|"Checking cgroup namespace"|"Checking required controllers"|"Verifying delegated controllers")
+                if grep -qiE 'cgroup2fs|cgroup\.controllers|/proc/self/cgroup|fstype=' "$preflight_log"; then
+                  CLASSIFICATION="environment_restriction"
+                fi
+                ;;
+              "Remounting private cgroup filesystem"|"Creating daemon cgroup"|"Migrating processes into daemon cgroup"|"Enabling subtree controllers"|"Creating jobs cgroup"|"Removing test jobs cgroup")
+                if grep -qiE 'Operation not permitted|Permission denied|Read-only file system|Device or resource busy|Invalid argument' "$preflight_log"; then
+                  CLASSIFICATION="environment_restriction"
+                fi
+                ;;
+              "Testing nsjail namespace creation and UID/GID mapping")
+                if grep -qiE 'clone\(|unshare\(|mount\(|uid_map|gid_map|setgroups|Operation not permitted|Permission denied|apparmor|seccomp' "$preflight_log"; then
+                  CLASSIFICATION="environment_restriction"
+                fi
+                ;;
+              "Docker container startup")
+                if grep -qiE 'cgroupns|cgroup namespace|SYS_ADMIN|Operation not permitted|Permission denied' "$preflight_log"; then
+                  CLASSIFICATION="environment_restriction"
+                fi
+                ;;
+            esac
           }
 
           classify_runtime_failure() {
@@ -512,12 +549,15 @@ jobs:
           }
 
           log "=== Host Kernel & Docker Environment ==="
-          uname -a | tee -a "$LOG_FILE"
+          uname -a 2>&1 | tee -a "$LOG_FILE"
           docker info --format 'CgroupDriver={{.CgroupDriver}} CgroupVersion={{.CgroupVersion}} ServerVersion={{.ServerVersion}}' 2>&1 | tee -a "$LOG_FILE" || true
           cat /sys/fs/cgroup/cgroup.controllers 2>&1 | tee -a "$LOG_FILE" || true
 
           log "=== Phase 0: Bounded Environment Preflight ==="
-          if docker run --rm \
+          PREFLIGHT_LOG="/tmp/runner-preflight.log"
+          : > "$PREFLIGHT_LOG"
+          set +e
+          docker run --rm \
             --name oj-runner-preflight \
             --init \
             --cap-drop=AUDIT_WRITE \
@@ -527,60 +567,126 @@ jobs:
             --cgroupns=private \
             "$RUNNER_IMAGE_REF" \
             bash -c '
-              set -euo pipefail
-              echo "Checking cgroups v2 filesystem type..."
-              test "$(stat -fc %T /sys/fs/cgroup)" = "cgroup2fs"
+              set -Eeuo pipefail
+              CURRENT_OP="Initializing preflight container"
+              on_err() {
+                local rc=$?
+                echo "PREFLIGHT_FAILED_STEP=${CURRENT_OP}" >&2
+                echo "PREFLIGHT_STEP_EXIT_CODE=${rc}" >&2
+                exit "$rc"
+              }
+              trap on_err ERR
 
-              echo "Checking private unified cgroup entry..."
-              grep -q "^0::" /proc/self/cgroup
+              CURRENT_OP="Checking cgroups v2 filesystem"
+              echo "[preflight] ${CURRENT_OP}..."
+              FS_TYPE="$(stat -fc %T /sys/fs/cgroup)"
+              echo "[preflight] /sys/fs/cgroup fstype=${FS_TYPE}"
+              test "$FS_TYPE" = "cgroup2fs"
 
-              echo "Checking private cgroup rw remount..."
+              CURRENT_OP="Checking cgroup namespace"
+              echo "[preflight] ${CURRENT_OP}..."
+              SELF_CG="$(cat /proc/self/cgroup)"
+              echo "[preflight] /proc/self/cgroup: ${SELF_CG}"
+              printf "%s\n" "$SELF_CG" | grep -q "^0::"
+
+              CURRENT_OP="Remounting private cgroup filesystem"
+              echo "[preflight] ${CURRENT_OP}..."
               mount -o remount,rw /sys/fs/cgroup
+              grep " /sys/fs/cgroup " /proc/mounts | head -n 1 || true
 
-              echo "Checking required cgroup v2 controllers (cpu, memory, pids)..."
+              CURRENT_OP="Checking required controllers"
+              echo "[preflight] ${CURRENT_OP}..."
               CONTROLLERS="$(cat /sys/fs/cgroup/cgroup.controllers)"
-              echo "Available controllers: ${CONTROLLERS}"
+              echo "[preflight] available controllers: ${CONTROLLERS}"
               for ctrl in cpu memory pids; do
                 echo "$CONTROLLERS" | grep -qw "$ctrl"
               done
 
-              echo "Checking cgroup v2 subtree delegation..."
+              CURRENT_OP="Creating daemon cgroup"
+              echo "[preflight] ${CURRENT_OP}..."
               mkdir -p /sys/fs/cgroup/oj-preflight-daemon
+
+              CURRENT_OP="Migrating processes into daemon cgroup"
+              echo "[preflight] ${CURRENT_OP}..."
+              ROOT_PROCS="$(cat /sys/fs/cgroup/cgroup.procs || true)"
+              echo "[preflight] root cgroup.procs before migration: $(echo "$ROOT_PROCS" | tr "\n" " ")"
               while IFS= read -r pid; do
-                [ -n "$pid" ] && echo "$pid" > /sys/fs/cgroup/oj-preflight-daemon/cgroup.procs 2>/dev/null || true
-              done < /sys/fs/cgroup/cgroup.procs
+                [ -n "$pid" ] || continue
+                if [ ! -d "/proc/${pid}" ]; then
+                  continue
+                fi
+                echo "$pid" > /sys/fs/cgroup/oj-preflight-daemon/cgroup.procs
+              done <<< "$ROOT_PROCS"
+              REMAINING_PROCS="$(tr "\n" " " < /sys/fs/cgroup/cgroup.procs | xargs || true)"
+              echo "[preflight] root cgroup.procs after migration: ${REMAINING_PROCS:-<empty>}"
+              test -z "$REMAINING_PROCS"
+              echo "[preflight] daemon cgroup.procs after migration: $(tr "\n" " " < /sys/fs/cgroup/oj-preflight-daemon/cgroup.procs)"
+
+              CURRENT_OP="Enabling subtree controllers"
+              echo "[preflight] ${CURRENT_OP}..."
               echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control
+              echo "[preflight] subtree_control: $(cat /sys/fs/cgroup/cgroup.subtree_control)"
+
+              CURRENT_OP="Creating jobs cgroup"
+              echo "[preflight] ${CURRENT_OP}..."
               mkdir -p /sys/fs/cgroup/oj-preflight-jobs
+
+              CURRENT_OP="Verifying delegated controllers"
+              echo "[preflight] ${CURRENT_OP}..."
               JOB_CTRLS="$(cat /sys/fs/cgroup/oj-preflight-jobs/cgroup.controllers)"
+              echo "[preflight] delegated jobs controllers: ${JOB_CTRLS}"
               for ctrl in cpu memory pids; do
                 echo "$JOB_CTRLS" | grep -qw "$ctrl"
               done
+
+              CURRENT_OP="Removing test jobs cgroup"
+              echo "[preflight] ${CURRENT_OP}..."
               rmdir /sys/fs/cgroup/oj-preflight-jobs
 
-              echo "Checking nsjail standalone namespace isolation probe..."
+              CURRENT_OP="Testing nsjail namespace creation and UID/GID mapping"
+              echo "[preflight] ${CURRENT_OP}..."
               /usr/local/bin/nsjail \
-                --really_quiet \
                 --mode o \
                 --user 65534:65534:1 \
                 --group 65534:65534:1 \
                 --chroot / \
                 --time_limit 5 \
-                -- /bin/sh -c '\''test "$(id -u)" = "65534" && test "$(id -g)" = "65534"'\''
+                -- /bin/sh -c '\''id; test "$(id -u)" = "65534" && test "$(id -g)" = "65534"'\''
               echo "PREFLIGHT_OK"
-            ' >>"$LOG_FILE" 2>&1; then
+            ' 2>&1 | tee "$PREFLIGHT_LOG" | tee -a "$LOG_FILE"
+          PREFLIGHT_STATUSES=("${PIPESTATUS[@]}")
+          if [ "$ERREXIT_WAS_SET" -eq 1 ]; then
+            set -e
+          fi
+          PREFLIGHT_RC="${PREFLIGHT_STATUSES[0]}"
+          PREFLIGHT_TEE1_RC="${PREFLIGHT_STATUSES[1]:-0}"
+          PREFLIGHT_TEE2_RC="${PREFLIGHT_STATUSES[2]:-0}"
+
+          if [ "$PREFLIGHT_TEE1_RC" -ne 0 ] || [ "$PREFLIGHT_TEE2_RC" -ne 0 ]; then
+            PREFLIGHT_PASSED="false"
+            CLASSIFICATION="unknown"
+            REASON="Diagnostic logging failure (tee) during preflight (docker=${PREFLIGHT_RC}, tee1=${PREFLIGHT_TEE1_RC}, tee2=${PREFLIGHT_TEE2_RC})"
+            echo "ERROR: ${REASON}" >&2
+          elif [ "$PREFLIGHT_RC" -eq 0 ]; then
             PREFLIGHT_PASSED="true"
             log "Bounded environment preflight passed."
           else
             PREFLIGHT_PASSED="false"
-            CLASSIFICATION="environment_restriction"
-            REASON="Bounded environment preflight failed: hosted runner restricted cgroup v2, remount, controller delegation, or nsjail namespace operations"
+            FAILED_OP="$(grep -E '^PREFLIGHT_FAILED_STEP=' "$PREFLIGHT_LOG" | tail -n1 | cut -d= -f2- || true)"
+            if [ -z "$FAILED_OP" ]; then
+              FAILED_OP="Docker container startup"
+            fi
+            classify_preflight_failure "$FAILED_OP" "$PREFLIGHT_LOG"
+            REASON="Preflight failed during '${FAILED_OP}' with exit status ${PREFLIGHT_RC}"
+            log "ERROR: ${REASON} (classification=${CLASSIFICATION})"
           fi
 
           if [ "$PREFLIGHT_PASSED" = "true" ]; then
             TEST_SECRET="$(openssl rand -hex 24)"
 
             log "=== Phase A: Production-Equivalent Runner Container Startup ==="
-            if ! docker run -d \
+            set +e
+            docker run -d \
               --name oj-runner-verify \
               --init \
               --cap-drop=AUDIT_WRITE \
@@ -596,8 +702,18 @@ jobs:
               -e NODE_OPTIONS=--max-old-space-size=80 \
               -e "RUNNER_API_SECRET=${TEST_SECRET}" \
               "$RUNNER_IMAGE_REF" \
-              sh -c 'mount -o remount,rw /sys/fs/cgroup && exec node server.js' >>"$LOG_FILE" 2>&1; then
-              REASON="Failed to start production-equivalent runner container after preflight passed"
+              sh -c 'mount -o remount,rw /sys/fs/cgroup && exec node server.js' 2>&1 | tee -a "$LOG_FILE"
+            PHASE_A_START_STATUSES=("${PIPESTATUS[@]}")
+            if [ "$ERREXIT_WAS_SET" -eq 1 ]; then
+              set -e
+            fi
+            PHASE_A_START_RC="${PHASE_A_START_STATUSES[0]}"
+            PHASE_A_START_TEE_RC="${PHASE_A_START_STATUSES[1]:-0}"
+            if [ "$PHASE_A_START_TEE_RC" -ne 0 ]; then
+              CLASSIFICATION="unknown"
+              REASON="Diagnostic logging failure (tee) starting runner container (docker=${PHASE_A_START_RC}, tee=${PHASE_A_START_TEE_RC})"
+            elif [ "$PHASE_A_START_RC" -ne 0 ]; then
+              REASON="Failed to start production-equivalent runner container after preflight passed (exit ${PHASE_A_START_RC})"
               classify_runtime_failure
             else
               READY=0
@@ -615,139 +731,174 @@ jobs:
               if [ "$READY" -ne 1 ]; then
                 REASON="Runner container did not pass /health check"
                 log "Container logs:"
-                docker logs oj-runner-verify >>"$LOG_FILE" 2>&1 || true
+                docker logs oj-runner-verify 2>&1 | tee -a "$LOG_FILE" || true
                 classify_runtime_failure
               else
                 log "Runner container /health is reachable; checking status, healthcheck, and execution..."
-                if ! docker exec oj-runner-verify node src/healthcheck.js >>"$LOG_FILE" 2>&1; then
-                  REASON="Runner startup cleanup / authenticated healthcheck failed"
-                  docker logs oj-runner-verify >>"$LOG_FILE" 2>&1 || true
-                  classify_runtime_failure
-                elif ! docker exec -e "TEST_SECRET=${TEST_SECRET}" oj-runner-verify node -e '
-                  const assert = require("node:assert/strict");
-                  const fs = require("node:fs/promises");
-                  (async () => {
-                    const secret = process.env.TEST_SECRET;
-                    const unauth = await fetch("http://127.0.0.1:8080/api/v1/status");
-                    assert.equal(unauth.status, 401);
-
-                    const statusRes = await fetch("http://127.0.0.1:8080/api/v1/status", {
-                      headers: { Authorization: `Bearer ${secret}` }
-                    });
-                    assert.equal(statusRes.status, 200);
-                    const statusBody = await statusRes.json();
-                    assert.equal(statusBody.status, "ok");
-                    assert.equal(statusBody.startup_cleanup_verified, true);
-                    assert.equal(statusBody.cleanup_failed, false);
-                    assert.equal(statusBody.jobs_started, 0);
-                    assert.equal(statusBody.active_jobs, 0);
-                    assert.equal(statusBody.accepting_jobs, true);
-                    console.log("PASS: Authenticated status endpoint verified");
-
-                    const headers = {
-                      "content-type": "application/json",
-                      authorization: `Bearer ${secret}`
-                    };
-                    const cases = [
-                      { language: "c", source_code: "#include <stdio.h>\nint main(void){printf(\"C_OK\\n\");return 0;}\n", expected: "C_OK" },
-                      { language: "cpp", source_code: "#include <iostream>\nint main(){std::cout<<\"CPP_OK\\n\";return 0;}\n", expected: "CPP_OK" },
-                      { language: "python", source_code: "print(\"PY_OK\")\n", expected: "PY_OK" },
-                      { language: "javascript", source_code: "console.log(\"JS_OK\");\n", expected: "JS_OK" },
-                      { language: "java", source_code: "public class Main{public static void main(String[] a){System.out.println(\"JAVA_OK\");}}\n", expected: "JAVA_OK" }
-                    ];
-                    for (const c of cases) {
-                      const r = await fetch("http://127.0.0.1:8080/api/v1/run", {
-                        method: "POST",
-                        headers,
-                        body: JSON.stringify({ language: c.language, source_code: c.source_code, stdin: "" })
-                      });
-                      assert.equal(r.status, 200, `${c.language} HTTP ${r.status}`);
-                      const b = await r.json();
-                      assert.equal(b.status, "Success", `${c.language} body=${JSON.stringify(b)}`);
-                      assert.equal(b.stdout.trim(), c.expected);
-                      assert.equal(b.compile_error, null);
-                      assert.equal(typeof b.execution_time_ms, "number");
-                      console.log(`PASS: ${c.language} real execution verified`);
-                    }
-
-                    const ceRes = await fetch("http://127.0.0.1:8080/api/v1/run", {
-                      method: "POST",
-                      headers,
-                      body: JSON.stringify({ language: "c", source_code: "int main(void){ return missing_var; }\n", stdin: "" })
-                    });
-                    assert.equal(ceRes.status, 200);
-                    const ceBody = await ceRes.json();
-                    assert.equal(ceBody.status, "CompileError");
-                    assert.equal(ceBody.stdout, "");
-                    assert.ok(ceBody.compile_error && ceBody.compile_error.length > 0);
-                    assert.equal(typeof ceBody.execution_time_ms, "number");
-                    console.log("PASS: Compilation error handling verified");
-
-                    const tleRes = await fetch("http://127.0.0.1:8080/api/v1/run", {
-                      method: "POST",
-                      headers,
-                      body: JSON.stringify({
-                        language: "python",
-                        source_code: "import time\ntime.sleep(10)\n",
-                        stdin: "",
-                        limits: { timeout_ms: 1000 }
-                      })
-                    });
-                    assert.equal(tleRes.status, 200);
-                    const tleBody = await tleRes.json();
-                    assert.equal(tleBody.status, "TimeLimitExceeded");
-                    assert.equal(tleBody.compile_error, null);
-                    assert.equal(typeof tleBody.execution_time_ms, "number");
-                    console.log("PASS: Execution timeout verified");
-
-                    const jobEntries = await fs.readdir("/opt/onlinejudge/jobs");
-                    assert.deepEqual(jobEntries.filter((n) => n.startsWith("job-")), []);
-                    const { prepareJobsCgroupParent } = require("./src/cgroups");
-                    const { jobsParent } = await prepareJobsCgroupParent();
-                    const cgEntries = await fs.readdir(jobsParent);
-                    assert.deepEqual(cgEntries.filter((n) => n.startsWith("job-")), []);
-                    console.log("PASS: Job workspace and cgroup cleanup verified");
-                  })().catch((err) => {
-                    console.error(err);
-                    process.exit(1);
-                  });
-                ' >>"$LOG_FILE" 2>&1; then
-                  REASON="Production-equivalent runner API or execution check failed"
-                  docker logs oj-runner-verify >>"$LOG_FILE" 2>&1 || true
+                set +e
+                docker exec oj-runner-verify node src/healthcheck.js 2>&1 | tee -a "$LOG_FILE"
+                HC_STATUSES=("${PIPESTATUS[@]}")
+                if [ "$ERREXIT_WAS_SET" -eq 1 ]; then
+                  set -e
+                fi
+                HC_RC="${HC_STATUSES[0]}"
+                HC_TEE_RC="${HC_STATUSES[1]:-0}"
+                if [ "$HC_TEE_RC" -ne 0 ]; then
+                  CLASSIFICATION="unknown"
+                  REASON="Diagnostic logging failure (tee) during runner healthcheck (exec=${HC_RC}, tee=${HC_TEE_RC})"
+                elif [ "$HC_RC" -ne 0 ]; then
+                  REASON="Runner startup cleanup / authenticated healthcheck failed (exit ${HC_RC})"
+                  docker logs oj-runner-verify 2>&1 | tee -a "$LOG_FILE" || true
                   classify_runtime_failure
                 else
-                  docker rm -f oj-runner-verify >/dev/null 2>&1 || true
-                  log "=== Phase B: Existing Runner Isolation & Sandbox Smoke Tests ==="
-                  if ! docker run --rm \
-                    --name oj-runner-smoke \
-                    --init \
-                    --cap-drop=AUDIT_WRITE \
-                    --cap-drop=MKNOD \
-                    --cap-drop=NET_RAW \
-                    --cap-add=SYS_ADMIN \
-                    --cgroupns=private \
-                    -e NODE_ENV=production \
-                    -e CGROUP_PROFILE=local \
-                    -v "${PWD}/runner/tests:/smoke-tests:ro" \
-                    "$RUNNER_IMAGE_REF" \
-                    bash -c '
-                      set -euo pipefail
-                      mount -o remount,rw /sys/fs/cgroup
-                      export BASE_DIR=/opt/onlinejudge
-                      export NSJAIL_BIN=/usr/local/bin/nsjail
-                      bash /smoke-tests/rootfs-smoke-test.sh
-                      bash /smoke-tests/sandbox-smoke-test.sh
-                      bash /smoke-tests/seccomp-smoke-test.sh
-                      bash /smoke-tests/resource-limits-smoke-test.sh
-                      bash /smoke-tests/execution-engine-smoke-test.sh
-                      bash /smoke-tests/api-smoke-test.sh
-                    ' >>"$LOG_FILE" 2>&1; then
-                    REASON="One or more Linux runner sandbox smoke tests failed after preflight passed"
+                  set +e
+                  docker exec -e "TEST_SECRET=${TEST_SECRET}" oj-runner-verify node -e '
+                    const assert = require("node:assert/strict");
+                    const fs = require("node:fs/promises");
+                    (async () => {
+                      const secret = process.env.TEST_SECRET;
+                      const unauth = await fetch("http://127.0.0.1:8080/api/v1/status");
+                      assert.equal(unauth.status, 401);
+
+                      const statusRes = await fetch("http://127.0.0.1:8080/api/v1/status", {
+                        headers: { Authorization: `Bearer ${secret}` }
+                      });
+                      assert.equal(statusRes.status, 200);
+                      const statusBody = await statusRes.json();
+                      assert.equal(statusBody.status, "ok");
+                      assert.equal(statusBody.startup_cleanup_verified, true);
+                      assert.equal(statusBody.cleanup_failed, false);
+                      assert.equal(statusBody.jobs_started, 0);
+                      assert.equal(statusBody.active_jobs, 0);
+                      assert.equal(statusBody.accepting_jobs, true);
+                      console.log("PASS: Authenticated status endpoint verified");
+
+                      const headers = {
+                        "content-type": "application/json",
+                        authorization: `Bearer ${secret}`
+                      };
+                      const cases = [
+                        { language: "c", source_code: "#include <stdio.h>\nint main(void){printf(\"C_OK\\n\");return 0;}\n", expected: "C_OK" },
+                        { language: "cpp", source_code: "#include <iostream>\nint main(){std::cout<<\"CPP_OK\\n\";return 0;}\n", expected: "CPP_OK" },
+                        { language: "python", source_code: "print(\"PY_OK\")\n", expected: "PY_OK" },
+                        { language: "javascript", source_code: "console.log(\"JS_OK\");\n", expected: "JS_OK" },
+                        { language: "java", source_code: "public class Main{public static void main(String[] a){System.out.println(\"JAVA_OK\");}}\n", expected: "JAVA_OK" }
+                      ];
+                      for (const c of cases) {
+                        const r = await fetch("http://127.0.0.1:8080/api/v1/run", {
+                          method: "POST",
+                          headers,
+                          body: JSON.stringify({ language: c.language, source_code: c.source_code, stdin: "" })
+                        });
+                        assert.equal(r.status, 200, `${c.language} HTTP ${r.status}`);
+                        const b = await r.json();
+                        assert.equal(b.status, "Success", `${c.language} body=${JSON.stringify(b)}`);
+                        assert.equal(b.stdout.trim(), c.expected);
+                        assert.equal(b.compile_error, null);
+                        assert.equal(typeof b.execution_time_ms, "number");
+                        console.log(`PASS: ${c.language} real execution verified`);
+                      }
+
+                      const ceRes = await fetch("http://127.0.0.1:8080/api/v1/run", {
+                        method: "POST",
+                        headers,
+                        body: JSON.stringify({ language: "c", source_code: "int main(void){ return missing_var; }\n", stdin: "" })
+                      });
+                      assert.equal(ceRes.status, 200);
+                      const ceBody = await ceRes.json();
+                      assert.equal(ceBody.status, "CompileError");
+                      assert.equal(ceBody.stdout, "");
+                      assert.ok(ceBody.compile_error && ceBody.compile_error.length > 0);
+                      assert.equal(typeof ceBody.execution_time_ms, "number");
+                      console.log("PASS: Compilation error handling verified");
+
+                      const tleRes = await fetch("http://127.0.0.1:8080/api/v1/run", {
+                        method: "POST",
+                        headers,
+                        body: JSON.stringify({
+                          language: "python",
+                          source_code: "import time\ntime.sleep(10)\n",
+                          stdin: "",
+                          limits: { timeout_ms: 1000 }
+                        })
+                      });
+                      assert.equal(tleRes.status, 200);
+                      const tleBody = await tleRes.json();
+                      assert.equal(tleBody.status, "TimeLimitExceeded");
+                      assert.equal(tleBody.compile_error, null);
+                      assert.equal(typeof tleBody.execution_time_ms, "number");
+                      console.log("PASS: Execution timeout verified");
+
+                      const jobEntries = await fs.readdir("/opt/onlinejudge/jobs");
+                      assert.deepEqual(jobEntries.filter((n) => n.startsWith("job-")), []);
+                      const { prepareJobsCgroupParent } = require("./src/cgroups");
+                      const { jobsParent } = await prepareJobsCgroupParent();
+                      const cgEntries = await fs.readdir(jobsParent);
+                      assert.deepEqual(cgEntries.filter((n) => n.startsWith("job-")), []);
+                      console.log("PASS: Job workspace and cgroup cleanup verified");
+                    })().catch((err) => {
+                      console.error(err);
+                      process.exit(1);
+                    });
+                  ' 2>&1 | tee -a "$LOG_FILE"
+                  API_STATUSES=("${PIPESTATUS[@]}")
+                  if [ "$ERREXIT_WAS_SET" -eq 1 ]; then
+                    set -e
+                  fi
+                  API_RC="${API_STATUSES[0]}"
+                  API_TEE_RC="${API_STATUSES[1]:-0}"
+                  if [ "$API_TEE_RC" -ne 0 ]; then
+                    CLASSIFICATION="unknown"
+                    REASON="Diagnostic logging failure (tee) during runner API execution check (exec=${API_RC}, tee=${API_TEE_RC})"
+                  elif [ "$API_RC" -ne 0 ]; then
+                    REASON="Production-equivalent runner API or execution check failed (exit ${API_RC})"
+                    docker logs oj-runner-verify 2>&1 | tee -a "$LOG_FILE" || true
                     classify_runtime_failure
                   else
-                    RUNTIME_VERIFIED="true"
-                    CLASSIFICATION="none"
-                    REASON=""
+                    docker rm -f oj-runner-verify >/dev/null 2>&1 || true
+                    log "=== Phase B: Existing Runner Isolation & Sandbox Smoke Tests ==="
+                    set +e
+                    docker run --rm \
+                      --name oj-runner-smoke \
+                      --init \
+                      --cap-drop=AUDIT_WRITE \
+                      --cap-drop=MKNOD \
+                      --cap-drop=NET_RAW \
+                      --cap-add=SYS_ADMIN \
+                      --cgroupns=private \
+                      -e NODE_ENV=production \
+                      -e CGROUP_PROFILE=local \
+                      -v "${PWD}/runner/tests:/smoke-tests:ro" \
+                      "$RUNNER_IMAGE_REF" \
+                      bash -c '
+                        set -euo pipefail
+                        mount -o remount,rw /sys/fs/cgroup
+                        export BASE_DIR=/opt/onlinejudge
+                        export NSJAIL_BIN=/usr/local/bin/nsjail
+                        bash /smoke-tests/rootfs-smoke-test.sh
+                        bash /smoke-tests/sandbox-smoke-test.sh
+                        bash /smoke-tests/seccomp-smoke-test.sh
+                        bash /smoke-tests/resource-limits-smoke-test.sh
+                        bash /smoke-tests/execution-engine-smoke-test.sh
+                        bash /smoke-tests/api-smoke-test.sh
+                      ' 2>&1 | tee -a "$LOG_FILE"
+                    SMOKE_STATUSES=("${PIPESTATUS[@]}")
+                    if [ "$ERREXIT_WAS_SET" -eq 1 ]; then
+                      set -e
+                    fi
+                    SMOKE_RC="${SMOKE_STATUSES[0]}"
+                    SMOKE_TEE_RC="${SMOKE_STATUSES[1]:-0}"
+                    if [ "$SMOKE_TEE_RC" -ne 0 ]; then
+                      CLASSIFICATION="unknown"
+                      REASON="Diagnostic logging failure (tee) during runner smoke tests (docker=${SMOKE_RC}, tee=${SMOKE_TEE_RC})"
+                    elif [ "$SMOKE_RC" -ne 0 ]; then
+                      REASON="One or more Linux runner sandbox smoke tests failed after preflight passed (exit ${SMOKE_RC})"
+                      classify_runtime_failure
+                    else
+                      RUNTIME_VERIFIED="true"
+                      CLASSIFICATION="none"
+                      REASON=""
+                    fi
                   fi
                 fi
               fi
@@ -773,6 +924,9 @@ jobs:
             echo "### Runner Linux Runtime Verification: INCOMPLETE (${CLASSIFICATION})"
             echo ""
             echo "- **Preflight passed**: \`${PREFLIGHT_PASSED}\`"
+            if [ -n "$FAILED_OP" ]; then
+              echo "- **Failed preflight operation**: \`${FAILED_OP}\` (exit \`${PREFLIGHT_RC}\`)"
+            fi
             echo "- **Failure reason**: ${REASON}"
             echo "- **Classification**: \`${CLASSIFICATION}\`"
             if [ "$CLASSIFICATION" = "environment_restriction" ]; then
@@ -780,7 +934,7 @@ jobs:
             elif [ "$CLASSIFICATION" = "application_defect" ]; then
               echo "- **Diagnosis**: Environment preflight passed, and runtime/API verification failed due to an application or container defect."
             else
-              echo "- **Diagnosis**: Environment preflight passed, and the failure could not be conclusively attributed to a specific application defect or hosted-runner restriction (\`unknown\`)."
+              echo "- **Diagnosis**: Failure could not be conclusively attributed to a confirmed hosted-runner environment restriction or a specific application defect (\`unknown\`)."
             fi
             echo "- **Production readiness**: Runner is **NOT** verified production-ready. Azure VM runtime verification remains mandatory."
             echo ""
@@ -792,6 +946,15 @@ jobs:
             echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
           exit 1
+
+      - name: Upload runner runtime diagnostic log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: runner-runtime-diagnostic-log
+          path: /tmp/runner-runtime-verify.log
+          retention-days: 1
+          if-no-files-found: warn
 
   publish:
     name: Publish Verified Images to GHCR
