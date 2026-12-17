@@ -1,4 +1,19 @@
+const net = require('node:net');
+
 const DEFAULT_TIMEOUT_MS = 3000;
+const WILDCARD_HOSTS = new Set(['0.0.0.0', '::', '::0']);
+
+function resolveHealthcheckHost(rawHost) {
+  const host = (rawHost === undefined || rawHost === null || String(rawHost).trim() === '')
+    ? '127.0.0.1'
+    : String(rawHost).trim();
+
+  if (WILDCARD_HOSTS.has(host)) {
+    throw new Error(`Invalid runner healthcheck host: wildcard address "${host}" is not allowed`);
+  }
+
+  return net.isIPv6(host) ? `[${host}]` : host;
+}
 
 function evaluateStatusPayload(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
@@ -33,6 +48,7 @@ function evaluateStatusPayload(payload) {
 }
 
 async function runHealthcheck({
+  host = process.env.RUNNER_HEALTHCHECK_HOST || process.env.RUNNER_HOST || '127.0.0.1',
   port = process.env.PORT || '8080',
   secret = process.env.RUNNER_API_SECRET,
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -41,6 +57,13 @@ async function runHealthcheck({
   const normalizedSecret = typeof secret === 'string' ? secret.trim() : '';
   if (!normalizedSecret) {
     return { ok: false, reason: 'RUNNER_API_SECRET is missing' };
+  }
+
+  let formattedHost;
+  try {
+    formattedHost = resolveHealthcheckHost(host);
+  } catch (err) {
+    return { ok: false, reason: err?.message || 'Invalid runner healthcheck host' };
   }
 
   const parsedPort = Number.parseInt(String(port), 10);
@@ -60,7 +83,7 @@ async function runHealthcheck({
   }
 
   try {
-    const response = await fetchImpl(`http://127.0.0.1:${parsedPort}/api/v1/status`, {
+    const response = await fetchImpl(`http://${formattedHost}:${parsedPort}/api/v1/status`, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${normalizedSecret}`,
@@ -108,6 +131,7 @@ if (require.main === module) {
 
 module.exports = {
   DEFAULT_TIMEOUT_MS,
+  resolveHealthcheckHost,
   evaluateStatusPayload,
   runHealthcheck,
 };

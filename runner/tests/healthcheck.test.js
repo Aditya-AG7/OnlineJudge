@@ -121,4 +121,55 @@ test('Runner authenticated status healthcheck unit and HTTP tests', async (t) =>
       await new Promise((resolve) => badJsonServer.close(resolve));
     }
   });
+
+  await t.test('runHealthcheck targets configured bind address and rejects wildcard addresses', async () => {
+    const requestedUrls = [];
+    const mockFetch = async (url) => {
+      requestedUrls.push(url);
+      return {
+        status: 200,
+        async json() {
+          return {
+            status: 'ok',
+            runner_instance_id: 'inst-bind',
+            jobs_started: 0,
+            startup_cleanup_verified: true,
+            active_jobs: 0,
+            cleanup_pending: false,
+            cleanup_failed: false,
+            accepting_jobs: true,
+          };
+        },
+      };
+    };
+
+    const ipv4Res = await runHealthcheck({
+      host: '172.30.241.1',
+      port: '8080',
+      secret: TEST_SECRET,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(ipv4Res.ok, true);
+    assert.equal(requestedUrls[0], 'http://172.30.241.1:8080/api/v1/status');
+
+    const ipv6Res = await runHealthcheck({
+      host: 'fd00::1',
+      port: '8080',
+      secret: TEST_SECRET,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(ipv6Res.ok, true);
+    assert.equal(requestedUrls[1], 'http://[fd00::1]:8080/api/v1/status');
+
+    for (const wildcard of ['0.0.0.0', '::']) {
+      const blocked = await runHealthcheck({
+        host: wildcard,
+        port: '8080',
+        secret: TEST_SECRET,
+        fetchImpl: mockFetch,
+      });
+      assert.equal(blocked.ok, false);
+      assert.match(blocked.reason, /wildcard/i);
+    }
+  });
 });

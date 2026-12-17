@@ -55,7 +55,7 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=5000
-      - RUNNER_BASE_URL=http://runner:8080
+      - RUNNER_BASE_URL=${RUNNER_BASE_URL:-http://172.30.241.1:8080}
       - TRUSTED_PROXY_IPS=${CADDY_PROXY_IP:-172.30.240.10}
       - EXECUTION_ENABLED=${EXECUTION_ENABLED:-true}
       - FORMAT_ENABLE_NATIVE=false
@@ -63,12 +63,10 @@ services:
       - NODE_OPTIONS=--max-old-space-size=112
     expose:
       - "5000"
-    depends_on:
-      runner:
-        condition: service_healthy
     networks:
-      - proxy-net
-      - runner-internal
+      proxy-net: {}
+      runner-net:
+        ipv4_address: ${BACKEND_RUNNER_IP:-172.30.241.2}
     logging: *default-logging
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5000/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
@@ -77,38 +75,9 @@ services:
       retries: 3
       start_period: 20s
 
-  runner:
-    image: ${RUNNER_IMAGE:?RUNNER_IMAGE must be set to a pinned GHCR runner image reference}
-    restart: "no"
-    init: true
-    stop_grace_period: 20s
-    env_file:
-      - ${RUNNER_ENV_FILE:-./deploy/runner.prod.env}
-    environment:
-      - NODE_ENV=production
-      - PORT=8080
-      - CGROUP_PROFILE=local
-      - RUNNER_MAX_CONCURRENT_JOBS=1
-      - NODE_OPTIONS=--max-old-space-size=80
-    expose:
-      - "8080"
-    cap_drop:
-      - AUDIT_WRITE
-      - MKNOD
-      - NET_RAW
-    cap_add:
-      - SYS_ADMIN
-    cgroup: private
-    command: ["sh", "-c", "mount -o remount,rw /sys/fs/cgroup && exec node server.js"]
-    networks:
-      - runner-internal
-    logging: *default-logging
-    healthcheck:
-      test: ["CMD", "node", "src/healthcheck.js"]
-      interval: 15s
-      timeout: 5s
-      retries: 3
-      start_period: 20s
+# Execution runner runs on the host as onlinejudge-runner.service (systemd delegated cgroups v2).
+# Provision /opt/onlinejudge/current from the verified RUNNER_IMAGE via deploy/scripts/install-runner.sh
+# and ensure onlinejudge-runner-net exists and onlinejudge-runner.service is healthy BEFORE starting backend.
 
 networks:
   proxy-net:
@@ -116,9 +85,9 @@ networks:
     ipam:
       config:
         - subnet: ${PROXY_NET_SUBNET:-172.30.240.0/28}
-  runner-internal:
-    driver: bridge
-    internal: true
+  runner-net:
+    external: true
+    name: ${RUNNER_DOCKER_NETWORK:-onlinejudge-runner-net}
 
 volumes:
   caddy_data:

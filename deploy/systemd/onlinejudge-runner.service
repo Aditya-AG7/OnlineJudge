@@ -1,0 +1,55 @@
+[Unit]
+Description=OnlineJudge Host-Native Sandboxed Execution Runner
+Documentation=file:///opt/onlinejudge/deploy/README.md
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=oj-runner
+Group=oj-runner
+Delegate=cpu memory pids
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+
+WorkingDirectory=/opt/onlinejudge/current/runner
+Environment=NODE_ENV=production
+Environment=CGROUP_PROFILE=ec2
+Environment=EC2_CGROUP_SERVICE_PATH=/system.slice/onlinejudge-runner.service
+Environment=ONLINEJUDGE_BASE_DIR=/opt/onlinejudge/current
+Environment=NSJAIL_BIN=/opt/onlinejudge/current/bin/nsjail
+Environment=JOBS_DIR=/opt/onlinejudge/jobs
+Environment=RUNNER_STATE_DIR=/opt/onlinejudge/state
+EnvironmentFile=/opt/onlinejudge/env/runner.prod.env
+ExecStartPre=/usr/bin/node /opt/onlinejudge/current/runner/server.js --preflight
+ExecStart=/usr/bin/node /opt/onlinejudge/current/runner/server.js
+
+# Allow Node shutdown handler to abort, kill nsjail/cgroup children, verify cleanup, and exit cleanly or non-zero
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=no
+
+# Defense-in-depth hardening (does not eliminate CAP_SYS_ADMIN risk; requires Phase 11.1.7 privilege approval before public deployment)
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=no
+LockPersonality=yes
+RestrictRealtime=yes
+ReadOnlyPaths=/opt/onlinejudge/releases /opt/onlinejudge/current
+ReadWritePaths=/opt/onlinejudge/jobs /opt/onlinejudge/state
+InaccessiblePaths=-/opt/onlinejudge/env/backend.prod.env -/run/docker.sock -/var/run/docker.sock -/var/lib/docker -/root -/home
+
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL
+AmbientCapabilities=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

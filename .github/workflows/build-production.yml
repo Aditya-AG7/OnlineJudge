@@ -71,6 +71,14 @@ jobs:
         shell: bash
         run: npm --prefix runner test
 
+      - name: Validate deployment scripts and Compose configuration
+        shell: bash
+        run: |
+          bash -n deploy/scripts/install-runner.sh
+          bash deploy/scripts/install-runner.sh --validate-only --image ghcr.io/example/onlinejudge-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          BACKEND_ENV_FILE=./deploy/backend.prod.env.example docker compose --env-file deploy/compose.prod.env.example -f docker-compose.prod.yml config -q
+          BACKEND_ENV_FILE=./deploy/backend.prod.env.example docker compose --env-file deploy/compose.prod.env.example -f docker-compose.prod.yml -f deploy/docker-compose.verify.yml config -q
+
   build-and-verify-backend:
     name: Build & Verify Backend Production Image
     needs:
@@ -442,7 +450,7 @@ jobs:
           if-no-files-found: error
 
   runner-linux-runtime:
-    name: Runner Linux Sandbox Runtime Verification
+    name: Runner Containerized Runtime Probe (Host-Native Pending Azure)
     needs:
       - build-and-verify-runner
     runs-on: ubuntu-24.04
@@ -955,7 +963,13 @@ jobs:
             else
               echo "- **Diagnosis**: Failure could not be conclusively attributed to a confirmed hosted-runner environment restriction or a specific application defect (\`unknown\`)."
             fi
-            echo "- **Production readiness**: Runner is **NOT** verified production-ready. Azure VM runtime verification remains mandatory."
+            echo "- **Production readiness**: Runner is **NOT** verified production-ready. Host-native systemd installation (\`deploy/scripts/install-runner.sh\`) and Azure VM runtime verification remain mandatory."
+            echo "- **Verification stages**:"
+            echo "  - **Image build verification**: PASSED"
+            echo "  - **Docker runtime probe failure**: INCOMPLETE (${CLASSIFICATION} — GitHub-hosted Docker blocked cgroup remount)"
+            echo "  - **Host-native runtime verification**: PENDING AZURE"
+            echo "  - **Private deployment verification**: PENDING AZURE"
+            echo "  - **Public security approval**: BLOCKED (requires Phase 11.1.7 privilege-model approval before Phase 11.1.10 public deployment)"
             echo ""
             echo "<details><summary>Captured verification log (last 120 lines)</summary>"
             echo ""
@@ -1226,6 +1240,12 @@ jobs:
             echo "RUNNER_IMAGE=${RUNNER_DIGEST_REF}"
             echo '```'
             echo ""
+            echo "- **Verification stages**:"
+            echo "  1. **Image build verification**: **PASSED** (both backend and runner artifact images verified)."
+            echo "  2. **Docker runtime probe failure**: Containerized CI cgroup probe blocked by host environment (obsolete for host-native deployment)."
+            echo "  3. **Host-native runtime verification**: **PENDING AZURE** (\`deploy/scripts/install-runner.sh\`, \`onlinejudge-runner.service\`, and 6 smoke scripts)."
+            echo "  4. **Private deployment verification**: **PENDING AZURE** (controlled private verification only)."
+            echo "  5. **Public security approval**: **BLOCKED** (requires Phase 11.1.7 privilege-model security approval before Phase 11.1.10 public deployment)."
             echo "- Verify package visibility in GitHub Packages and keep packages private unless public access is explicitly intended."
             echo "- Azure VM runtime verification per \`deploy/README.md\` remains mandatory before public deployment."
           } >> "$GITHUB_STEP_SUMMARY"

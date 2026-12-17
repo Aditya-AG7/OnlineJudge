@@ -13,6 +13,7 @@ const {
   DEFAULT_MAX_OUTPUT_BYTES,
   runSandboxedJob,
 } = require('./sandboxRunner');
+const { prepareJobsCgroupParent, readPids } = require('./cgroups');
 
 const MAX_JOB_DEADLINE_MS = 600_000;
 const DEFAULT_JOB_DEADLINE_MS = 180_000;
@@ -515,7 +516,32 @@ async function executeJob(
     if (workspaceCreated) {
       onCleanupStateChange?.(true);
       try {
-        await cleanupWorkspace(jobId, workspaceOptions);
+        const hasMockCg = Boolean(cgroupOptions && Object.keys(cgroupOptions).length > 0);
+        const verifyJobCgroupsClean =
+          !deps.runSandboxedJob && (process.platform === 'linux' || hasMockCg)
+            ? async () => {
+                try {
+                  const { jobsParent } = await prepareJobsCgroupParent(cgroupOptions);
+                  const entries = await fs.readdir(jobsParent, { withFileTypes: true });
+                  const prefix = `${jobId}-`;
+                  for (const entry of entries) {
+                    if (!entry.isDirectory() || !entry.name.startsWith(prefix)) continue;
+                    const pids = await readPids(path.join(jobsParent, entry.name));
+                    if (pids.length > 0) return false;
+                    return false;
+                  }
+                  return true;
+                } catch {
+                  return false;
+                }
+              }
+            : undefined;
+
+        await cleanupWorkspace(jobId, {
+          ...workspaceOptions,
+          confirmJobTerminated: !cleanupFailed,
+          verifyJobCgroupsClean,
+        });
       } catch {
         cleanupFailed = true;
       } finally {

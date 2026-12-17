@@ -1,20 +1,187 @@
+const fs = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
 const { createApp } = require('./src/app');
-const { verifyRunnerStartupEnvironment } = require('./src/startupCleanup');
+const {
+  verifyRunnerStartupEnvironment,
+  verifyRunnerShutdownClean,
+} = require('./src/startupCleanup');
+const { persistCleanupFailureState } = require('./src/cleanupState');
+
+const WILDCARD_HOSTS = new Set(['0.0.0.0', '::', '::0']);
+const DEFAULT_SHUTDOWN_GRACE_MS = 15_000;
+const MAX_SHUTDOWN_GRACE_MS = 120_000;
+
+function resolveRunnerBindConfig(env = process.env) {
+  const isProduction = (env.NODE_ENV || 'development') === 'production';
+  const rawHost = env.RUNNER_HOST ?? env.HOST;
+  let host;
+
+  if (rawHost === undefined || rawHost === null) {
+    host = isProduction ? '127.0.0.1' : '0.0.0.0';
+  } else {
+    host = String(rawHost).trim();
+  }
+
+  if (!host) {
+    throw new Error('Invalid configuration: RUNNER_HOST must not be empty');
+  }
+
+  if (isProduction && WILDCARD_HOSTS.has(host)) {
+    throw new Error(
+      `Invalid configuration: production RUNNER_HOST "${host}" must not bind indiscriminately to all interfaces`
+    );
+  }
+
+  if (host !== 'localhost' && net.isIP(host) === 0) {
+    throw new Error(
+      `Invalid configuration: RUNNER_HOST "${host}" must be a valid IPv4/IPv6 address or "localhost"`
+    );
+  }
+
+  const rawPort = env.PORT === undefined || env.PORT === '' ? '8080' : String(env.PORT).trim();
+  const port = Number.parseInt(rawPort, 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || String(port) !== rawPort) {
+    throw new Error(`Invalid configuration: PORT "${rawPort}" must be an integer between 1 and 65535`);
+  }
+
+  return { host, port, isProduction };
+}
+
+function resolveShutdownGraceMs(env = process.env) {
+  const raw = env.RUNNER_SHUTDOWN_GRACE_MS;
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return DEFAULT_SHUTDOWN_GRACE_MS;
+  }
+  const parsed = Number.parseInt(String(raw).trim(), 10);
+  if (!Number.isInteger(parsed) || parsed < 1_000 || parsed > MAX_SHUTDOWN_GRACE_MS) {
+    throw new Error(
+      `Invalid configuration: RUNNER_SHUTDOWN_GRACE_MS must be an integer between 1000 and ${MAX_SHUTDOWN_GRACE_MS}`
+    );
+  }
+  return parsed;
+}
+
+function createRunnerShutdownHandler({
+  app: targetApp,
+  server,
+  drainTimeoutMs = DEFAULT_SHUTDOWN_GRACE_MS,
+  verifyShutdownCleanFn = verifyRunnerShutdownClean,
+  startupState = null,
+  exitFn = process.exit,
+} = {}) {
+  let shutdownPromise = null;
+
+  return function shutdown(signal = 'SIGTERM') {
+    if (shutdownPromise) {
+      return shutdownPromise;
+    }
+
+    shutdownPromise = (async () => {
+      console.log(`Received ${signal}; stopping new runner job admission and draining active work...`);
+
+      let forcedExit = false;
+      const forceTimer = setTimeout(() => {
+        forcedExit = true;
+        if (server && typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections();
+        }
+        console.error('CRITICAL: Runner graceful shutdown timed out; forcing exit with error status');
+        exitFn(1);
+      }, drainTimeoutMs + 5_000);
+      if (typeof forceTimer.unref === 'function') {
+        forceTimer.unref();
+      }
+
+      try {
+        const drainResult = typeof targetApp.beginShutdown === 'function'
+          ? await targetApp.beginShutdown({ drainTimeoutMs })
+          : { ok: true, cleanupFailed: false, cleanupPending: false, timedOut: false, reason: null };
+
+        if (server && typeof server.closeIdleConnections === 'function') {
+          server.closeIdleConnections();
+        }
+
+        await new Promise((resolve) => {
+          if (!server || !server.listening) {
+            resolve();
+            return;
+          }
+          server.close(() => resolve());
+        });
+
+        if (forcedExit) {
+          return;
+        }
+
+        const cleanCheck = startupState && !startupState.verified
+          ? { verified: true, skipped: true }
+          : await verifyShutdownCleanFn();
+
+        clearTimeout(forceTimer);
+
+        if (forcedExit) {
+          return;
+        }
+
+        if (!drainResult.ok || !cleanCheck.verified) {
+          const failureReason = drainResult.reason || cleanCheck.reason || 'unknown shutdown cleanup failure';
+          if (typeof targetApp.latchCleanupFailure === 'function') {
+            await targetApp.latchCleanupFailure(failureReason, 'shutdown');
+          }
+          console.error(
+            `CRITICAL: Runner shutdown completed with unresolved cleanup or drain errors: ${failureReason}`
+          );
+          exitFn(1);
+          return;
+        }
+
+        console.log('Runner graceful shutdown and cleanup verification complete.');
+        exitFn(0);
+      } catch (err) {
+        clearTimeout(forceTimer);
+        if (forcedExit) {
+          return;
+        }
+        const errMsg = err ? err.message || String(err) : 'Unknown error';
+        if (typeof targetApp.latchCleanupFailure === 'function') {
+          await targetApp.latchCleanupFailure(errMsg, 'shutdown');
+        }
+        console.error(
+          `CRITICAL: Error during runner graceful shutdown: ${errMsg}`
+        );
+        exitFn(1);
+      }
+    })();
+
+    return shutdownPromise;
+  };
+}
 
 const startupState = {
   verified: false,
+  cleanupFailed: false,
   reason: 'Startup cleanup verification pending',
 };
 
 const app = createApp({
   getStartupCleanupVerified: () => startupState.verified,
+  getCleanupFailed: () => startupState.cleanupFailed,
+  onCleanupFailure: async ({ reason, source, runnerInstanceId, jobId }) => {
+    startupState.cleanupFailed = true;
+    await persistCleanupFailureState({ reason, source, runnerInstanceId, jobId });
+  },
 });
-const PORT = Number(process.env.PORT) || 8080;
 
-if (require.main === module) {
-  verifyRunnerStartupEnvironment()
+function startRunnerServer({ env = process.env } = {}) {
+  const bindConfig = resolveRunnerBindConfig(env);
+  const drainTimeoutMs = resolveShutdownGraceMs(env);
+
+  verifyRunnerStartupEnvironment({ persistOnFailure: true })
     .then((res) => {
       startupState.verified = Boolean(res.verified);
+      startupState.cleanupFailed = Boolean(res.cleanupFailed || res.persistentCleanupFailed);
       startupState.reason = res.reason || null;
       if (!startupState.verified) {
         console.error(`CRITICAL: Runner startup verification failed closed: ${startupState.reason}`);
@@ -26,20 +193,109 @@ if (require.main === module) {
     })
     .catch((err) => {
       startupState.verified = false;
+      startupState.cleanupFailed = true;
       startupState.reason = err?.message || 'Startup verification error';
       console.error(`CRITICAL: Runner startup verification error: ${startupState.reason}`);
     });
 
-  const server = app.listen(PORT, () => {
-    console.log(`Runner service listening on port ${PORT}`);
+  const server = app.listen(bindConfig.port, bindConfig.host, () => {
+    console.log(`Runner service listening on port ${bindConfig.port} (host=${bindConfig.host})`);
   });
 
-  const shutdown = () => {
-    server.close(() => process.exit(0));
-  };
+  const shutdown = createRunnerShutdownHandler({
+    app,
+    server,
+    drainTimeoutMs,
+    startupState,
+  });
 
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+  return { app, server, bindConfig, shutdown, startupState };
 }
+
+function verifyBindHostInterface(host, interfacesFn = os.networkInterfaces) {
+  if (host === '0.0.0.0' || host === '::' || host === '::0' || host === 'localhost') {
+    return { ok: true, assignedAddresses: [] };
+  }
+
+  const ifaces = interfacesFn() || {};
+  const assignedAddresses = [];
+  for (const entries of Object.values(ifaces)) {
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if (entry && typeof entry.address === 'string') {
+        assignedAddresses.push(entry.address);
+      }
+    }
+  }
+
+  if (!assignedAddresses.includes(host)) {
+    throw new Error(
+      `Configured RUNNER_HOST "${host}" is not assigned to any host network interface (assigned: ${
+        assignedAddresses.join(', ') || 'none'
+      }). Verify persistent runner bridge network is present.`
+    );
+  }
+
+  return { ok: true, assignedAddresses };
+}
+
+function runRunnerStartupPreflight({
+  env = process.env,
+  interfacesFn = os.networkInterfaces,
+  fsModule = fs,
+} = {}) {
+  const bindConfig = resolveRunnerBindConfig(env);
+  resolveShutdownGraceMs(env);
+  verifyBindHostInterface(bindConfig.host, interfacesFn);
+
+  if (bindConfig.isProduction) {
+    const baseDir = path.resolve(env.ONLINEJUDGE_BASE_DIR || '/opt/onlinejudge/current');
+    const jobsDir = path.resolve(env.JOBS_DIR || '/opt/onlinejudge/jobs');
+    const stateDir = path.resolve(env.RUNNER_STATE_DIR || '/opt/onlinejudge/state');
+    const nsjailBin = path.resolve(env.NSJAIL_BIN || path.join(baseDir, 'bin', 'nsjail'));
+
+    for (const reqDir of [baseDir, jobsDir, stateDir]) {
+      const st = fsModule.statSync(reqDir);
+      if (!st.isDirectory()) {
+        throw new Error(`Required directory does not exist: ${reqDir}`);
+      }
+    }
+    const jobsLst = fsModule.lstatSync(jobsDir);
+    const stateLst = fsModule.lstatSync(stateDir);
+    if (jobsLst.isSymbolicLink() || stateLst.isSymbolicLink()) {
+      throw new Error('JOBS_DIR and RUNNER_STATE_DIR must be real non-symlink directories');
+    }
+    fsModule.accessSync(nsjailBin, fsModule.constants.X_OK);
+  }
+
+  return { ok: true, bindConfig };
+}
+
+if (require.main === module) {
+  if (process.argv.includes('--preflight')) {
+    try {
+      const result = runRunnerStartupPreflight();
+      console.log(
+        `Runner preflight verified (host=${result.bindConfig.host}, port=${result.bindConfig.port})`
+      );
+      process.exit(0);
+    } catch (err) {
+      console.error(`Runner preflight failed: ${err?.message || 'Unknown error'}`);
+      process.exit(1);
+    }
+  } else {
+    startRunnerServer();
+  }
+}
+
+app.resolveRunnerBindConfig = resolveRunnerBindConfig;
+app.resolveShutdownGraceMs = resolveShutdownGraceMs;
+app.verifyBindHostInterface = verifyBindHostInterface;
+app.runRunnerStartupPreflight = runRunnerStartupPreflight;
+app.createRunnerShutdownHandler = createRunnerShutdownHandler;
+app.startRunnerServer = startRunnerServer;
 
 module.exports = app;

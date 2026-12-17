@@ -3,6 +3,7 @@ const express = require('express');
 const { requireRunnerAuth } = require('./auth');
 const { createConcurrencyLimiter } = require('./concurrency');
 const { RESULT_STATUS, executeJob } = require('./executionEngine');
+const { persistCleanupFailureState } = require('./cleanupState');
 const {
   API_LIMITS,
   RequestValidationError,
@@ -68,11 +69,41 @@ function createApp(options = {}) {
     (() => (typeof options.startupCleanupVerified === 'boolean'
       ? options.startupCleanupVerified
       : Boolean(options.executeJob)));
+  const getExternalCleanupFailed =
+    options.getCleanupFailed || (() => Boolean(options.initialCleanupFailed));
+  const onCleanupFailure =
+    options.onCleanupFailure ||
+    (options.cleanupStateOptions
+      ? ({ reason, source, jobId }) =>
+          persistCleanupFailureState(
+            { reason, source, runnerInstanceId, jobId },
+            options.cleanupStateOptions
+          )
+      : null);
 
   let cleanupPendingCount = 0;
   let cleanupFailed = false;
+  let shuttingDown = false;
+  let activeExecution = null;
   let jobsStarted = 0;
   const recentRequests = new Map();
+
+  function isCleanupFailed() {
+    return cleanupFailed || Boolean(getExternalCleanupFailed());
+  }
+
+  async function latchAndPersistCleanupFailure(reason, source = 'execution', jobId = null) {
+    cleanupFailed = true;
+    if (typeof onCleanupFailure === 'function') {
+      try {
+        await onCleanupFailure({ reason, source, runnerInstanceId, jobId });
+      } catch (err) {
+        console.error(
+          `CRITICAL: Failed to persist cleanup-failure state (${source}): ${err?.message || 'unknown error'}`
+        );
+      }
+    }
+  }
 
   function recordRequestState(requestId, state) {
     if (!requestId) return;
@@ -106,11 +137,55 @@ function createApp(options = {}) {
     cleanupPendingCount = Math.max(0, cleanupPendingCount + (pending ? 1 : -1));
   }
 
+  function checkAdmissionReady(clientRequestId, res) {
+    if (shuttingDown) {
+      recordRequestState(clientRequestId, 'rejected');
+      res.status(503).json({
+        error: 'Runner is shutting down and not accepting new jobs',
+      });
+      return false;
+    }
+
+    if (!getStartupCleanupVerified()) {
+      recordRequestState(clientRequestId, 'rejected');
+      res.status(503).json({
+        error: 'Runner startup cleanup verification has not completed',
+      });
+      return false;
+    }
+
+    if (isCleanupFailed()) {
+      recordRequestState(clientRequestId, 'rejected');
+      res.status(503).json({
+        error: 'Runner sandbox cleanup is in a degraded state; operator intervention required',
+      });
+      return false;
+    }
+
+    return true;
+  }
+
+  function runTrackedJob(executeParams, abortController) {
+    const jobPromise = Promise.resolve().then(() => executeJobFn(executeParams));
+    const settled = jobPromise
+      .finally(() => {
+        if (activeExecution && activeExecution.promise === settled) {
+          activeExecution = null;
+        }
+      })
+      .catch(() => {});
+    activeExecution = { abortController, promise: settled };
+    return jobPromise;
+  }
+
   const app = express();
   app.disable('x-powered-by');
 
   app.get('/health', (_req, res) => {
-    res.status(200).json({ status: 'ok', service: 'runner' });
+    if (shuttingDown) {
+      return res.status(503).json({ status: 'unavailable', service: 'runner' });
+    }
+    return res.status(200).json({ status: 'ok', service: 'runner' });
   });
 
   const apiRouter = express.Router();
@@ -123,17 +198,19 @@ function createApp(options = {}) {
     const activeJobs = limiter.activeCount;
     const cleanupPending = cleanupPendingCount > 0;
     const startupVerified = Boolean(getStartupCleanupVerified());
+    const effectiveCleanupFailed = isCleanupFailed();
+    const healthyAndOpen = startupVerified && !effectiveCleanupFailed && !shuttingDown;
     const acceptingJobs =
-      startupVerified && !cleanupFailed && !cleanupPending && activeJobs < limiter.maxLimit;
+      healthyAndOpen && !cleanupPending && activeJobs < limiter.maxLimit;
 
     return res.status(200).json({
-      status: startupVerified && !cleanupFailed ? 'ok' : 'unavailable',
+      status: healthyAndOpen ? 'ok' : 'unavailable',
       runner_instance_id: runnerInstanceId,
       jobs_started: jobsStarted,
       startup_cleanup_verified: startupVerified,
       active_jobs: activeJobs,
       cleanup_pending: cleanupPending,
-      cleanup_failed: cleanupFailed,
+      cleanup_failed: effectiveCleanupFailed,
       accepting_jobs: acceptingJobs,
       recent_request_status: recentRequestStatus,
     });
@@ -142,18 +219,8 @@ function createApp(options = {}) {
   apiRouter.post('/run', async (req, res) => {
     const clientRequestId = parseClientRequestId(req);
 
-    if (!getStartupCleanupVerified()) {
-      recordRequestState(clientRequestId, 'rejected');
-      return res.status(503).json({
-        error: 'Runner startup cleanup verification has not completed',
-      });
-    }
-
-    if (cleanupFailed) {
-      recordRequestState(clientRequestId, 'rejected');
-      return res.status(503).json({
-        error: 'Runner sandbox cleanup is in a degraded state; operator intervention required',
-      });
+    if (!checkAdmissionReady(clientRequestId, res)) {
+      return undefined;
     }
 
     let validated;
@@ -197,7 +264,7 @@ function createApp(options = {}) {
 
     try {
       const internalJobId = `job-${crypto.randomUUID()}`;
-      const jobResult = await executeJobFn({
+      const jobResult = await runTrackedJob({
         jobId: internalJobId,
         language: validated.language,
         sourceCode: validated.source_code,
@@ -205,12 +272,31 @@ function createApp(options = {}) {
         executionLimitsOverride: validated.limitsOverride,
         abortSignal: abortController.signal,
         onCleanupStateChange,
-      });
+      }, abortController);
 
       const failedCleanup = Boolean(jobResult?.cleanupFailed);
+      if (failedCleanup) {
+        await latchAndPersistCleanupFailure(
+          jobResult?.error?.message || 'Sandbox cgroup or workspace cleanup failed during /run',
+          'execution',
+          internalJobId
+        );
+      }
       releaseSlot(failedCleanup);
 
-      if (res.writableEnded || abortController.signal.aborted) {
+      if (res.writableEnded) {
+        return undefined;
+      }
+
+      if (shuttingDown) {
+        return res.status(503).json({
+          error: 'Runner is shutting down; active execution terminated',
+          status: RESULT_STATUS.INTERNAL_ERROR,
+        });
+      }
+
+      if (abortController.signal.aborted) {
+        res.destroy();
         return undefined;
       }
 
@@ -242,18 +328,8 @@ function createApp(options = {}) {
   apiRouter.post('/evaluate', async (req, res) => {
     const clientRequestId = parseClientRequestId(req);
 
-    if (!getStartupCleanupVerified()) {
-      recordRequestState(clientRequestId, 'rejected');
-      return res.status(503).json({
-        error: 'Runner startup cleanup verification has not completed',
-      });
-    }
-
-    if (cleanupFailed) {
-      recordRequestState(clientRequestId, 'rejected');
-      return res.status(503).json({
-        error: 'Runner sandbox cleanup is in a degraded state; operator intervention required',
-      });
+    if (!checkAdmissionReady(clientRequestId, res)) {
+      return undefined;
     }
 
     let validated;
@@ -297,7 +373,7 @@ function createApp(options = {}) {
 
     try {
       const internalJobId = `job-${crypto.randomUUID()}`;
-      const jobResult = await executeJobFn({
+      const jobResult = await runTrackedJob({
         jobId: internalJobId,
         language: validated.language,
         sourceCode: validated.source_code,
@@ -311,12 +387,31 @@ function createApp(options = {}) {
         executionLimitsOverride: validated.limitsOverride,
         abortSignal: abortController.signal,
         onCleanupStateChange,
-      });
+      }, abortController);
 
       const failedCleanup = Boolean(jobResult?.cleanupFailed);
+      if (failedCleanup) {
+        await latchAndPersistCleanupFailure(
+          jobResult?.error?.message || 'Sandbox cgroup or workspace cleanup failed during /evaluate',
+          'execution',
+          internalJobId
+        );
+      }
       releaseSlot(failedCleanup);
 
-      if (res.writableEnded || abortController.signal.aborted) {
+      if (res.writableEnded) {
+        return undefined;
+      }
+
+      if (shuttingDown) {
+        return res.status(503).json({
+          error: 'Runner is shutting down; active execution terminated',
+          verdict: RESULT_STATUS.INTERNAL_ERROR,
+        });
+      }
+
+      if (abortController.signal.aborted) {
+        res.destroy();
         return undefined;
       }
 
@@ -375,6 +470,78 @@ function createApp(options = {}) {
     }
     return res.status(500).json({ error: 'Internal runner error' });
   });
+
+  app.getShutdownState = () => ({
+    shuttingDown,
+    cleanupFailed: isCleanupFailed(),
+    cleanupPending: cleanupPendingCount > 0,
+    activeJobs: limiter.activeCount,
+  });
+
+  app.latchCleanupFailure = async (reason, source = 'shutdown', jobId = null) => {
+    await latchAndPersistCleanupFailure(reason, source, jobId);
+  };
+
+  /**
+   * Drains active execution cleanly: rejects new jobs, aborts the in-flight job,
+   * and waits up to drainTimeoutMs for sandbox termination and cleanup to finish.
+   */
+  app.beginShutdown = async ({ drainTimeoutMs = 15_000 } = {}) => {
+    shuttingDown = true;
+
+    const current = activeExecution;
+    let timedOut = false;
+
+    if (current) {
+      if (current.abortController && !current.abortController.signal.aborted) {
+        current.abortController.abort();
+      }
+
+      const timeoutMs =
+        Number.isInteger(drainTimeoutMs) && drainTimeoutMs > 0 ? drainTimeoutMs : 15_000;
+      let timer;
+      try {
+        await Promise.race([
+          current.promise.catch(() => undefined),
+          new Promise((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              resolve();
+            }, timeoutMs);
+            if (typeof timer.unref === 'function') {
+              timer.unref();
+            }
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    const cleanupPending = cleanupPendingCount > 0;
+    const activeJobsRemaining = limiter.activeCount;
+    const effectiveCleanupFailed = isCleanupFailed();
+    const ok = !timedOut && !effectiveCleanupFailed && !cleanupPending && activeJobsRemaining === 0;
+    let reason = null;
+    if (timedOut) {
+      reason = 'Timed out waiting for active job termination and cleanup during shutdown';
+      await latchAndPersistCleanupFailure(reason, 'shutdown');
+    } else if (effectiveCleanupFailed || cleanupPending || activeJobsRemaining > 0) {
+      reason = `Runner shutdown finished with unresolved state (cleanupFailed=${effectiveCleanupFailed}, cleanupPending=${cleanupPending}, activeJobs=${activeJobsRemaining})`;
+      if (!effectiveCleanupFailed) {
+        await latchAndPersistCleanupFailure(reason, 'shutdown');
+      }
+    }
+
+    return {
+      ok,
+      timedOut,
+      cleanupFailed: isCleanupFailed(),
+      cleanupPending,
+      activeJobsRemaining,
+      reason,
+    };
+  };
 
   return app;
 }

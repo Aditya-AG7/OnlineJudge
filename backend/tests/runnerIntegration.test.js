@@ -1286,4 +1286,75 @@ test('Phase 10.2 Runner Client, Admission Control & Execution Integration', asyn
       SubmissionResult.find = origResultFind;
     }
   });
+
+  await t.test('Host-native runner URL configuration validates and preserves coordinated clean-start and uncertain recovery', async () => {
+    const prodConfig = loadAndValidateConfig(
+      {
+        NODE_ENV: 'production',
+        MONGO_URI: 'mongodb+srv://u:p@cluster/db',
+        JWT_SECRET: TEST_SECRET,
+        FRONTEND_URL: 'https://oj.vercel.app',
+        TRUSTED_PROXY_IPS: '172.30.240.10',
+        EXECUTION_ENABLED: 'true',
+        RUNNER_BASE_URL: 'http://172.30.241.1:8080',
+        RUNNER_API_SECRET: RUNNER_SECRET,
+      },
+      { requireMongoUri: true, requireRunnerConfig: true }
+    );
+    assert.equal(prodConfig.runnerConfig.baseUrl, 'http://172.30.241.1:8080');
+    assert.equal(prodConfig.runnerConfig.enabled, true);
+
+    let verified = false;
+    const realRunner = createRunnerApp({
+      getSecret: () => RUNNER_SECRET,
+      getStartupCleanupVerified: () => verified,
+      executeJob: async () => ({
+        status: RUNNER_RESULT_STATUS.SUCCESS,
+        compile: null,
+        executions: [{ status: RUNNER_RESULT_STATUS.SUCCESS, stdout: 'OK', stderr: '', durationMs: 2, memoryPeakBytes: 1024 }],
+      }),
+    });
+
+    await withHttpServer(realRunner, async (baseUrl) => {
+      const client = createRunnerClient({ baseUrl, apiSecret: RUNNER_SECRET });
+      const admission = createExecutionAdmission({
+        maxConcurrentJobs: 1,
+        maxQueueSize: 3,
+        queueTimeoutMs: 5000,
+        maxPerUserOutstanding: 1,
+        recoveryPollIntervalMs: 50,
+        recoveryMaxAttempts: 10,
+        checkRunnerStatus: ({ requestId } = {}) => client.getStatus({ requestId }),
+      });
+
+      try {
+        // Coordinated clean-start fails closed while runner startup cleanup is unverified
+        const initialStartup = await admission.verifyStartupRunnerState();
+        assert.deepEqual(initialStartup, { ready: false, state: 'awaiting_clean_startup' });
+        assert.equal(admission.getStats().runnerUncertain, true);
+        await assert.rejects(
+          admission.acquireExecution({ userId: 'u-host-1' }),
+          (err) => err instanceof AdmissionError && err.statusCode === 503
+        );
+
+        // Once host-native runner verifies startup cleanup, background sync clears runnerUncertain
+        verified = true;
+        await new Promise((r) => setTimeout(r, 120));
+        assert.equal(admission.getStats().runnerUncertain, false);
+        const cleanStartup = await admission.verifyStartupRunnerState();
+        assert.deepEqual(cleanStartup, { ready: true, state: 'clean_startup' });
+
+        const lease = await admission.acquireExecution({ userId: 'u-host-1' });
+        lease.release({ uncertainCompletion: true, requestId: 'unknown-req-id-1' });
+        assert.equal(admission.getStats().runnerUncertain, true);
+
+        const st = await client.getStatus({ requestId: 'unknown-req-id-1' });
+        assert.equal(st.status, 'ok');
+        assert.equal(st.startup_cleanup_verified, true);
+        assert.equal(st.recent_request_status, 'unknown');
+      } finally {
+        admission.beginShutdown();
+      }
+    });
+  });
 });

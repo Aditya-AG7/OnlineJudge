@@ -5,9 +5,12 @@ const os = require('node:os');
 const path = require('node:path');
 const {
   CgroupError,
+  resetLatchedBaseCgroups,
   getCgroupProfile,
   detectCgroupV2Mount,
   readSelfCgroupRelPath,
+  resolveBaseCgroupDir,
+  prepareJobsCgroupParent,
   createJobCgroup,
   cleanupJobCgroup,
   readCgroupTelemetry,
@@ -171,6 +174,157 @@ test('readCgroupTelemetry parses memory.peak, memory.events, and pids.events acc
     assert.equal(t.memoryEvents.oom_kill, 1);
     assert.equal(t.pidsEvents.max, 2);
   } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ec2 production cgroup latches delegated service root and prevents oj-daemon recursion after migration', async () => {
+  resetLatchedBaseCgroups();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-cg-ec2-'));
+  const cgRoot = path.join(tmpDir, 'cgroup');
+  const serviceRel = '/system.slice/onlinejudge-runner.service';
+  const serviceDir = path.join(cgRoot, 'system.slice', 'onlinejudge-runner.service');
+  const mountsFile = path.join(tmpDir, 'mounts');
+  const selfCgFile = path.join(tmpDir, 'self_cgroup');
+
+  try {
+    await createMockCgroupDir(serviceDir, {
+      controllers: 'cpu memory pids',
+      subtree: '',
+      procs: '2001',
+    });
+    await createMockCgroupDir(path.join(serviceDir, 'oj-daemon'), {
+      controllers: 'cpu memory pids',
+    });
+    await createMockCgroupDir(path.join(serviceDir, 'oj-jobs'), {
+      controllers: 'cpu memory pids',
+    });
+    await createMockCgroupDir(path.join(serviceDir, 'oj-jobs', 'job-1'), {
+      controllers: 'cpu memory pids',
+    });
+    await createMockCgroupDir(path.join(serviceDir, 'oj-jobs', 'job-2'), {
+      controllers: 'cpu memory pids',
+    });
+    await fs.writeFile(mountsFile, `cgroup2 ${cgRoot} cgroup2 rw,nosuid,nodev,noexec,relatime 0 0\n`, 'utf8');
+    await fs.writeFile(selfCgFile, `0::${serviceRel}\n`, 'utf8');
+
+    const opts = {
+      profile: 'ec2',
+      cgroupRoot: cgRoot,
+      servicePath: serviceRel,
+      mountsPath: mountsFile,
+      selfCgroupPath: selfCgFile,
+    };
+
+    const first = await prepareJobsCgroupParent(opts);
+    assert.equal(first.baseDir, serviceDir);
+    assert.equal(first.jobsParent, path.join(serviceDir, 'oj-jobs'));
+    assert.equal(
+      (await fs.readFile(path.join(serviceDir, 'oj-daemon', 'cgroup.procs'), 'utf8')).trim(),
+      '2001'
+    );
+
+    // Simulate kernel moving daemon into oj-daemon after evacuation
+    await fs.writeFile(selfCgFile, `0::${serviceRel}/oj-daemon\n`, 'utf8');
+
+    const job1 = await createJobCgroup('job-1', opts);
+    const job2 = await createJobCgroup('job-2', opts);
+    assert.equal(job1.baseDir, serviceDir);
+    assert.equal(job1.jobCgroupDir, path.join(serviceDir, 'oj-jobs', 'job-1'));
+    assert.equal(job2.jobCgroupDir, path.join(serviceDir, 'oj-jobs', 'job-2'));
+    await assert.rejects(fs.stat(path.join(serviceDir, 'oj-daemon', 'oj-daemon')));
+    await assert.rejects(fs.stat(path.join(serviceDir, 'oj-daemon', 'oj-jobs')));
+  } finally {
+    resetLatchedBaseCgroups();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ec2 production cgroup rejects root, traversal, outside-subtree, and recursive daemon paths', async () => {
+  resetLatchedBaseCgroups();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-cg-invalid-'));
+  const cgRoot = path.join(tmpDir, 'cgroup');
+  const mountsFile = path.join(tmpDir, 'mounts');
+  const selfCgFile = path.join(tmpDir, 'self_cgroup');
+
+  try {
+    await fs.mkdir(cgRoot, { recursive: true });
+    await fs.writeFile(mountsFile, `cgroup2 ${cgRoot} cgroup2 rw,relatime 0 0\n`, 'utf8');
+
+    // Root cgroup rejected even without explicit servicePath
+    await fs.writeFile(selfCgFile, '0::/\n', 'utf8');
+    await assert.rejects(
+      resolveBaseCgroupDir(getCgroupProfile({ profile: 'ec2', cgroupRoot: cgRoot }), {
+        mountsPath: mountsFile,
+        selfCgroupPath: selfCgFile,
+        disableCache: true,
+      }),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_EC2_NO_DELEGATED_PATH'
+    );
+
+    // Relative traversal in configured servicePath rejected
+    await fs.writeFile(selfCgFile, '0::/system.slice/onlinejudge-runner.service\n', 'utf8');
+    await assert.rejects(
+      resolveBaseCgroupDir(
+        getCgroupProfile({
+          profile: 'ec2',
+          cgroupRoot: cgRoot,
+          servicePath: '/system.slice/../bad',
+        }),
+        { selfCgroupPath: selfCgFile, disableCache: true }
+      ),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_INVALID_SERVICE_PATH'
+    );
+
+    // Recursive daemon path in self cgroup rejected
+    await fs.writeFile(
+      selfCgFile,
+      '0::/system.slice/onlinejudge-runner.service/oj-daemon/oj-daemon\n',
+      'utf8'
+    );
+    await assert.rejects(
+      resolveBaseCgroupDir(
+        getCgroupProfile({
+          profile: 'ec2',
+          cgroupRoot: cgRoot,
+          servicePath: '/system.slice/onlinejudge-runner.service',
+        }),
+        { selfCgroupPath: selfCgFile, disableCache: true }
+      ),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_NESTED_DAEMON_PATH'
+    );
+
+    // Process running outside delegated service subtree rejected
+    await fs.writeFile(selfCgFile, '0::/user.slice/user-1000.slice\n', 'utf8');
+    await assert.rejects(
+      resolveBaseCgroupDir(
+        getCgroupProfile({
+          profile: 'ec2',
+          cgroupRoot: cgRoot,
+          servicePath: '/system.slice/onlinejudge-runner.service',
+        }),
+        { selfCgroupPath: selfCgFile, disableCache: true }
+      ),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_OUTSIDE_SERVICE_SUBTREE'
+    );
+
+    // Missing delegation controllers file fails closed
+    const missingDelegDir = path.join(cgRoot, 'system.slice', 'no-delegate.service');
+    await fs.mkdir(missingDelegDir, { recursive: true });
+    await fs.writeFile(selfCgFile, '0::/system.slice/no-delegate.service\n', 'utf8');
+    await assert.rejects(
+      prepareJobsCgroupParent({
+        profile: 'ec2',
+        cgroupRoot: cgRoot,
+        servicePath: '/system.slice/no-delegate.service',
+        mountsPath: mountsFile,
+        selfCgroupPath: selfCgFile,
+        disableCache: true,
+      }),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_FILE_UNREADABLE'
+    );
+  } finally {
+    resetLatchedBaseCgroups();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

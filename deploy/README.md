@@ -269,9 +269,10 @@ If the GHCR packages are **private**, authenticate Docker on the Azure VM using 
    ```
 2. Pull the digest-pinned images cleanly onto the Azure VM:
    ```bash
-   docker compose --env-file deploy/compose.prod.env -f docker-compose.prod.yml pull backend runner
+   docker compose --env-file deploy/compose.prod.env -f docker-compose.prod.yml pull backend
+   docker pull --platform=linux/amd64 "$RUNNER_IMAGE"
    ```
-   *(Or pull explicitly via `docker pull "$BACKEND_IMAGE"` and `docker pull "$RUNNER_IMAGE"`.)*
+   *(Because the execution runner now runs host-natively via `onlinejudge-runner.service`, `docker-compose.prod.yml` manages `backend` and `caddy`, while `deploy/scripts/install-runner.sh` extracts runner artifacts from `RUNNER_IMAGE`.)*
 3. Confirm both pulled images target `linux/amd64`:
    ```bash
    set -a && . ./deploy/compose.prod.env && set +a
@@ -284,4 +285,408 @@ If the GHCR packages are **private**, authenticate Docker on the Azure VM using 
    docker image inspect "$BACKEND_IMAGE" --format '{{json .RepoDigests}}'
    docker image inspect "$RUNNER_IMAGE" --format '{{json .RepoDigests}}'
    ```
-5. Proceed to **Section 5 (Phase 11.1 Private Azure Verification)** and **Section 6 (Benchmarking Plan)**. **Azure VM runtime verification remains mandatory regardless of GitHub Actions results.**
+5. Proceed to **Section 5 (Phase 11.1 Private Azure Verification)**, **Section 6 (Benchmarking Plan)**, and **Section 7 (Host-Native Systemd Runner Deployment & Verification)**. **Azure VM runtime verification remains mandatory regardless of GitHub Actions results.**
+
+---
+
+## 7. Host-Native Production Runner (Phase 11.1.4C)
+
+### Architecture Overview
+Containerized `runner` execution is blocked in Docker on GitHub-hosted Linux and Azure (`mount: /sys/fs/cgroup: cannot remount cgroup read-write, is write-protected.`). Production uses:
+
+```text
+Caddy (Docker, proxy-net 172.30.240.10)
+  -> Express Backend (Docker, proxy-net + runner-net 172.30.241.2)
+       -> Private authenticated HTTP (http://172.30.241.1:8080, Bearer secret)
+            -> onlinejudge-runner.service (Host-native systemd, User=oj-runner, Delegate=cpu memory pids)
+                 -> nsjail (/opt/onlinejudge/current/bin/nsjail)
+                      -> Language rootfs + read-only toolchains + Kafel seccomp
+```
+
+- **Local development** (`docker-compose.yml`) remains unchanged (`CGROUP_PROFILE=local`).
+- **Production Compose** (`docker-compose.prod.yml`) runs only `backend` and `caddy`; `runner` is installed atomically from the pinned `RUNNER_IMAGE` artifact on the Azure host.
+
+### Host Prerequisites (Azure Ubuntu 24.04 x86_64)
+1. Required runtime libraries for `nsjail`:
+   ```bash
+   sudo apt-get update
+   sudo apt-get install -y --no-install-recommends libprotobuf32t64 libnl-route-3-200
+   ```
+2. Reproducible Node.js 22 provisioning (NodeSource APT + GPG keyring, matching `runner/Dockerfile.prod`; never use unverified `curl | bash`):
+   ```bash
+   sudo apt-get update
+   sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+   sudo install -d -m 0755 /etc/apt/keyrings
+   curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | sudo gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+   echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" | sudo tee /etc/apt/sources.list.d/nodesource.list >/dev/null
+   sudo apt-get update
+   sudo apt-get install -y --no-install-recommends nodejs
+   node -v   # Must print v22.x.y
+   which node  # Expected: /usr/bin/node
+   ```
+
+### Privilege Model, Security Gate (Phase 11.1.7) & Bounded Azure Verification
+- **Daemon identity**: Runs under dedicated non-login system account `oj-runner:oj-runner` (not `root`, and never added to the `docker` group).
+- **Capabilities**: `CapabilityBoundingSet` and `AmbientCapabilities` are restricted to `CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL` so `nsjail` can create mount/PID/net/user/cgroup namespaces and map UID/GID `65534:65534` under Ubuntu 24.04 (`kernel.apparmor_restrict_unprivileged_userns=1`) while keeping `NoNewPrivileges=yes` enabled and omitting `CAP_DAC_OVERRIDE` / `CAP_DAC_READ_SEARCH`.
+- **Credential & Docker isolation**: `/opt/onlinejudge/env/backend.prod.env` (`0600 root:root`), `/opt/onlinejudge/env/runner.prod.env` (`0600 root:root`), and `/opt/onlinejudge/env/compose.prod.env` (`0600 root:root`) reside in `/opt/onlinejudge/env` (`0700 root:root`) and are additionally masked via `InaccessiblePaths=-/opt/onlinejudge/env/backend.prod.env -/run/docker.sock -/var/run/docker.sock -/var/lib/docker -/root -/home`. `runner.prod.env` must never contain `MONGO_URI`, `JWT_SECRET`, or `GEMINI_API_KEY`.
+- **Public approval blockers (Phase 11.1.7 gate before Phase 11.1.10)**:
+  - **Ambient `CAP_SYS_ADMIN` exposure**: Conditionally acceptable **only for private Azure verification with trusted diagnostic/test programs**. Because Node.js holds `CAP_SYS_ADMIN`, `ProtectSystem=strict`, `ProtectHome=yes`, and `InaccessiblePaths=` are defense-in-depth only and **not** a complete isolation boundary against a compromised Node.js daemon. **Phase 11.1.7 must evaluate and implement a narrowly scoped privileged execution broker or alternative privilege separation before Phase 11.1.10 public deployment approval.**
+  - **Abrupt termination / crash recovery**: `cleanup-failure.json` is written during handled startup, execution, or graceful `SIGTERM` failures, and **may not be persisted on abrupt `SIGKILL`, OOM kill, or storage failure**. During controlled private verification, abnormal runner termination requires **mandatory manual host inspection** (check processes, `oj-jobs` cgroups, and `/opt/onlinejudge/jobs`). Phase 11.1.7 crash-recovery hardening must evaluate writing a persistent dirty-state marker *before* execution admission.
+
+**Standalone bounded Azure verification procedure for `oj-runner` capability & hardening compatibility** (trusted diagnostics only; uses `/opt/toolchain/bin/python3` inside `/opt/onlinejudge/current/rootfs/python` + `python.kafel` — do not weaken capabilities, systemd hardening, AppArmor, or seccomp):
+```bash
+PRIV_UNIT="oj-priv-verify-$(date +%s)-$$"
+sudo systemd-run --wait --pipe --collect \
+  -u "${PRIV_UNIT}.service" \
+  -p User=oj-runner -p Group=oj-runner \
+  -p Delegate="cpu memory pids" \
+  -p CPUAccounting=yes -p MemoryAccounting=yes -p TasksAccounting=yes \
+  -p RuntimeMaxSec=30s -p TimeoutStopSec=10s \
+  -p NoNewPrivileges=yes -p RestrictSUIDSGID=yes \
+  -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes \
+  -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes \
+  -p ProtectControlGroups=no -p LockPersonality=yes -p RestrictRealtime=yes \
+  -p ReadOnlyPaths="/opt/onlinejudge/releases /opt/onlinejudge/current" \
+  -p ReadWritePaths="/opt/onlinejudge/jobs /opt/onlinejudge/state" \
+  -p InaccessiblePaths="-/opt/onlinejudge/env/backend.prod.env -/run/docker.sock -/var/run/docker.sock -/var/lib/docker -/root -/home" \
+  -p CapabilityBoundingSet="CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL" \
+  -p AmbientCapabilities="CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL" \
+  -p RestrictAddressFamilies="AF_UNIX AF_INET AF_INET6 AF_NETLINK" \
+  /bin/bash -s -- "${PRIV_UNIT}.service" <<'EOF'
+set -euo pipefail
+EXPECTED_UNIT="$1"
+echo "=== 1. Identity, Capabilities & Hardening ==="
+id
+grep -E '^(Uid|Gid|CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs):' /proc/self/status
+
+echo "=== 2. Delegated Cgroup Hierarchy ==="
+CG_REL="$(cut -d: -f3 /proc/self/cgroup)"
+[ "$CG_REL" = "/system.slice/${EXPECTED_UNIT}" ] || { echo "Unexpected cgroup path: $CG_REL" >&2; exit 1; }
+CG_BASE="/sys/fs/cgroup${CG_REL}"
+[ -w "${CG_BASE}/cgroup.procs" ] || { echo "Delegated cgroup not writable: ${CG_BASE}" >&2; exit 1; }
+mkdir -p "${CG_BASE}/oj-daemon" "${CG_BASE}/oj-jobs"
+echo $$ > "${CG_BASE}/oj-daemon/cgroup.procs"
+REMAINING_PROCS="$(tr -d ' \n' < "${CG_BASE}/cgroup.procs")"
+[ -z "$REMAINING_PROCS" ] || { echo "Parent cgroup not process-free: $REMAINING_PROCS" >&2; exit 1; }
+echo "+cpu +memory +pids" > "${CG_BASE}/cgroup.subtree_control"
+echo "+cpu +memory +pids" > "${CG_BASE}/oj-jobs/cgroup.subtree_control"
+
+JOB_CG="${CG_BASE}/oj-jobs/job-priv-1"
+mkdir -p "$JOB_CG"
+for c in cpu memory pids; do
+  grep -qw "$c" "${JOB_CG}/cgroup.controllers" || { echo "Missing controller $c in ${JOB_CG}" >&2; exit 1; }
+done
+echo "+cpu +memory +pids" > "${JOB_CG}/cgroup.subtree_control"
+
+echo "=== 3. Production Rootfs/Seccomp Probe & Live Cgroup Readback ==="
+PROBE_OUT="$(mktemp)"
+trap 'rm -f "$PROBE_OUT"; rmdir "${JOB_CG}"/NSJAIL.* 2>/dev/null || true; rmdir "$JOB_CG" 2>/dev/null || true' EXIT
+/opt/onlinejudge/current/bin/nsjail \
+  --really_quiet \
+  --mode o \
+  --user 65534:65534:1 \
+  --group 65534:65534:1 \
+  --chroot /opt/onlinejudge/current/rootfs/python \
+  --cwd /sandbox \
+  --use_cgroupv2 --cgroupv2_mount "$JOB_CG" \
+  --cgroup_mem_max 67108864 --cgroup_mem_swap_max 0 \
+  --cgroup_pids_max 4 --cgroup_cpu_ms_per_sec 500 \
+  --rlimit_as 256 --rlimit_fsize 16 --rlimit_stack 64 --rlimit_nofile 256 \
+  --time_limit 5 \
+  --seccomp_policy /opt/onlinejudge/current/runner/config/seccomp/python.kafel \
+  --env PATH=/opt/toolchain/bin:/usr/bin:/bin \
+  --bindmount /dev/null:/dev/null \
+  --bindmount_ro /dev/urandom:/dev/urandom \
+  --bindmount_ro /opt/onlinejudge/current/toolchains/python:/opt/toolchain \
+  --tmpfsmount /sandbox/tmp \
+  -- /opt/toolchain/bin/python3 -c 'import os, time; print("SANDBOX_IDS", os.getuid(), os.geteuid(), os.getgid(), os.getegid(), flush=True); time.sleep(2)' >"$PROBE_OUT" &
+NSJAIL_PID=$!
+
+LIVE_READ=0
+for _ in $(seq 1 20); do
+  NSJAIL_SUB="$(find "$JOB_CG" -mindepth 1 -maxdepth 1 -type d -name 'NSJAIL.*' | head -n 1 || true)"
+  if [ -n "$NSJAIL_SUB" ] && [ -s "${NSJAIL_SUB}/cgroup.procs" ]; then
+    echo "LIVE_CGROUP_DIR=${NSJAIL_SUB}"
+    echo "memory.max=$(cat "${NSJAIL_SUB}/memory.max")"
+    echo "memory.swap.max=$(cat "${NSJAIL_SUB}/memory.swap.max")"
+    echo "pids.max=$(cat "${NSJAIL_SUB}/pids.max")"
+    echo "cpu.max=$(cat "${NSJAIL_SUB}/cpu.max")"
+    LIVE_READ=1
+    break
+  fi
+  sleep 0.1
+done
+wait "$NSJAIL_PID"
+cat "$PROBE_OUT"
+grep -q '^SANDBOX_IDS 65534 65534 65534 65534$' "$PROBE_OUT"
+[ "$LIVE_READ" -eq 1 ] || { echo "Failed to observe live NSJAIL child cgroup limits" >&2; exit 1; }
+for child in "$JOB_CG"/NSJAIL.*; do
+  [ -e "$child" ] && rmdir "$child"
+done
+rmdir "$JOB_CG"
+trap - EXIT
+rm -f "$PROBE_OUT"
+echo "PASS: Privilege & live cgroup probe succeeded"
+EOF
+# Confirm no residual diagnostic unit or sandbox processes exist
+systemctl is-active "${PRIV_UNIT}.service" >/dev/null 2>&1 && { echo "Residual diagnostic unit active" >&2; exit 1; } || echo "OK: diagnostic unit cleaned"
+pgrep -a nsjail || echo "OK: no residual nsjail processes"
+```
+
+### SCP Deployment Layout, Protected Directory Hierarchy & Staging Workflow
+Because `/opt/onlinejudge` was previously initialized under `azureuser`, establish root-owned protection explicitly with `sudo install` (do **not** rely on `chmod` to fix ownership and do **not** transfer local `.env` files or overwrite `/opt/onlinejudge/env/*.prod.env`):
+
+1. **Stage files from local workstation into `$HOME/oj-stage` on Azure** (never SCP directly into `/opt/onlinejudge`):
+   ```bash
+   ssh <azure-user>@<azure-host> 'mkdir -p ~/oj-stage/deploy/scripts ~/oj-stage/deploy/systemd'
+   scp docker-compose.prod.yml <azure-user>@<azure-host>:~/oj-stage/docker-compose.prod.yml
+   scp deploy/docker-compose.verify.yml deploy/Caddyfile deploy/README.md \
+     <azure-user>@<azure-host>:~/oj-stage/deploy/
+   scp deploy/scripts/install-runner.sh \
+     <azure-user>@<azure-host>:~/oj-stage/deploy/scripts/install-runner.sh
+   scp deploy/systemd/onlinejudge-runner.service \
+     <azure-user>@<azure-host>:~/oj-stage/deploy/systemd/onlinejudge-runner.service
+   ```
+2. **Protect hierarchy & install staged files as `root` on Azure**:
+   ```bash
+   sudo chown root:root /opt/onlinejudge
+   sudo chmod 0755 /opt/onlinejudge
+   sudo install -d -o root -g root -m 0755 /opt/onlinejudge/releases /opt/onlinejudge/deploy /opt/onlinejudge/deploy/scripts /opt/onlinejudge/deploy/systemd
+   sudo install -d -o root -g root -m 0700 /opt/onlinejudge/env
+   sudo install -d -o oj-runner -g oj-runner -m 0711 /opt/onlinejudge/jobs
+   sudo install -d -o oj-runner -g oj-runner -m 0700 /opt/onlinejudge/state
+
+   sudo install -o root -g root -m 0644 ~/oj-stage/docker-compose.prod.yml /opt/onlinejudge/docker-compose.prod.yml
+   sudo install -o root -g root -m 0644 ~/oj-stage/deploy/docker-compose.verify.yml /opt/onlinejudge/deploy/docker-compose.verify.yml
+   sudo install -o root -g root -m 0644 ~/oj-stage/deploy/Caddyfile /opt/onlinejudge/deploy/Caddyfile
+   sudo install -o root -g root -m 0644 ~/oj-stage/deploy/README.md /opt/onlinejudge/deploy/README.md
+   sudo install -o root -g root -m 0750 ~/oj-stage/deploy/scripts/install-runner.sh /opt/onlinejudge/deploy/scripts/install-runner.sh
+   sudo install -o root -g root -m 0644 ~/oj-stage/deploy/systemd/onlinejudge-runner.service /opt/onlinejudge/deploy/systemd/onlinejudge-runner.service
+   rm -rf ~/oj-stage
+   ```
+
+### Secret-Preserving Atomic Environment Migration
+Creates protected backups (`0700`/`0600 root:root`), rejects duplicate keys, atomically replaces `/opt/onlinejudge/env/{backend,runner,compose}.prod.env` via `fsync` + `os.replace`, preserves all secrets (`MONGO_URI`, `JWT_SECRET`, `GEMINI_API_KEY`, `RUNNER_API_SECRET`, etc.), and prints PASS/FAIL only:
+```bash
+sudo python3 - <<'PY'
+import os, re, shutil, sys, tempfile
+from datetime import datetime, timezone
+
+ENV_DIR = "/opt/onlinejudge/env"
+PATHS = {
+    "backend": os.path.join(ENV_DIR, "backend.prod.env"),
+    "runner": os.path.join(ENV_DIR, "runner.prod.env"),
+    "compose": os.path.join(ENV_DIR, "compose.prod.env"),
+}
+
+os.chown(ENV_DIR, 0, 0)
+os.chmod(ENV_DIR, 0o700)
+ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+backup_dir = os.path.join(ENV_DIR, "backups", ts)
+os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+os.chown(os.path.dirname(backup_dir), 0, 0)
+os.chmod(os.path.dirname(backup_dir), 0o700)
+os.chown(backup_dir, 0, 0)
+os.chmod(backup_dir, 0o700)
+
+def parse_env_lines(path):
+    lines = open(path, "r", encoding="utf-8").read().splitlines()
+    seen = {}
+    for idx, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in line:
+            raise ValueError(f"Malformed line {idx} in {path}")
+        key = line.split("=", 1)[0].strip()
+        if key in seen:
+            raise ValueError(f"Duplicate key '{key}' in {path} (lines {seen[key]} and {idx})")
+        seen[key] = idx
+    return lines
+
+def atomic_write_env(path, new_lines):
+    dir_name = os.path.dirname(path)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=dir_name, prefix=".env.tmp.", delete=False) as tf:
+            tmp_path = tf.name
+            os.fchown(tf.fileno(), 0, 0)
+            os.fchmod(tf.fileno(), 0o600)
+            tf.write("\n".join(new_lines) + "\n")
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, path)
+        os.chown(path, 0, 0)
+        os.chmod(path, 0o600)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+def upsert_env(lines, updates, remove_keys=()):
+    out = []
+    remaining = dict(updates)
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            out.append(line)
+            continue
+        k = line.split("=", 1)[0].strip()
+        if k in remove_keys:
+            continue
+        if k in remaining:
+            out.append(f"{k}={remaining.pop(k)}")
+        else:
+            out.append(line)
+    for k, v in remaining.items():
+        out.append(f"{k}={v}")
+    return out
+
+for name, p in PATHS.items():
+    st = os.lstat(p)
+    if os.path.islink(p):
+        raise ValueError(f"Refusing symlink env file: {p}")
+    bak = os.path.join(backup_dir, os.path.basename(p))
+    shutil.copy2(p, bak)
+    os.chown(bak, 0, 0)
+    os.chmod(bak, 0o600)
+
+b_lines = parse_env_lines(PATHS["backend"])
+r_lines = parse_env_lines(PATHS["runner"])
+c_lines = parse_env_lines(PATHS["compose"])
+
+b_new = upsert_env(b_lines, {"RUNNER_BASE_URL": "http://172.30.241.1:8080"})
+r_new = upsert_env(r_lines, {
+    "CGROUP_PROFILE": "ec2",
+    "RUNNER_HOST": "172.30.241.1",
+    "EC2_CGROUP_SERVICE_PATH": "/system.slice/onlinejudge-runner.service",
+    "ONLINEJUDGE_BASE_DIR": "/opt/onlinejudge/current",
+    "NSJAIL_BIN": "/opt/onlinejudge/current/bin/nsjail",
+    "JOBS_DIR": "/opt/onlinejudge/jobs",
+    "RUNNER_STATE_DIR": "/opt/onlinejudge/state",
+    "RUNNER_SHUTDOWN_GRACE_MS": "15000",
+})
+c_new = upsert_env(c_lines, {
+    "BACKEND_ENV_FILE": "/opt/onlinejudge/env/backend.prod.env",
+    "RUNNER_DOCKER_NETWORK": "onlinejudge-runner-net",
+    "RUNNER_BRIDGE_SUBNET": "172.30.241.0/29",
+    "RUNNER_BRIDGE_GATEWAY": "172.30.241.1",
+    "BACKEND_RUNNER_IP": "172.30.241.2",
+    "RUNNER_BASE_URL": "http://172.30.241.1:8080",
+}, remove_keys=("RUNNER_ENV_FILE",))
+
+atomic_write_env(PATHS["backend"], b_new)
+atomic_write_env(PATHS["runner"], r_new)
+atomic_write_env(PATHS["compose"], c_new)
+
+def to_map(lines):
+    m = {}
+    for l in lines:
+        s = l.strip()
+        if s and not s.startswith("#"):
+            k, v = l.split("=", 1)
+            m[k.strip()] = v.strip()
+    return m
+
+bm, rm, cm = to_map(parse_env_lines(PATHS["backend"])), to_map(parse_env_lines(PATHS["runner"])), to_map(parse_env_lines(PATHS["compose"]))
+checks = [
+    ("Matching non-empty RUNNER_API_SECRET", bool(bm.get("RUNNER_API_SECRET")) and bm.get("RUNNER_API_SECRET") == rm.get("RUNNER_API_SECRET")),
+    ("JWT_SECRET distinct from RUNNER_API_SECRET", bool(bm.get("JWT_SECRET")) and bm.get("JWT_SECRET") != bm.get("RUNNER_API_SECRET")),
+    ("MONGO_URI and GEMINI_API_KEY preserved", bm.get("MONGO_URI", "").startswith("mongodb") and bool(bm.get("GEMINI_API_KEY"))),
+    ("Architecture vars set", bm.get("RUNNER_BASE_URL") == "http://172.30.241.1:8080" and rm.get("CGROUP_PROFILE") == "ec2" and rm.get("RUNNER_HOST") == "172.30.241.1" and cm.get("BACKEND_ENV_FILE") == "/opt/onlinejudge/env/backend.prod.env"),
+    ("Obsolete Docker runner vars removed", "RUNNER_ENV_FILE" not in cm),
+    ("Restrictive 0600 root:root permissions", all((os.stat(p).st_uid == 0 and (os.stat(p).st_mode & 0o777) == 0o600) for p in PATHS.values())),
+]
+failed = False
+for label, ok in checks:
+    print(f"{'PASS' if ok else 'FAIL'}: {label}")
+    if not ok:
+        failed = True
+sys.exit(1 if failed else 0)
+PY
+```
+
+### Persistent Runner Network Validation & Host Firewall
+Validate subnet non-overlap, create or strictly verify `onlinejudge-runner-net` (rejecting mismatched driver/subnet/gateway), and verify UFW `INPUT` filtering:
+```bash
+# Check existing routes/Docker subnets before creating 172.30.241.0/29
+ip route show
+sudo docker network ls -q | xargs -r sudo docker network inspect --format '{{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{end}}'
+
+if ! sudo docker network inspect onlinejudge-runner-net >/dev/null 2>&1; then
+  sudo docker network create --driver bridge --subnet 172.30.241.0/29 --gateway 172.30.241.1 onlinejudge-runner-net
+fi
+sudo docker network inspect onlinejudge-runner-net --format '{{.Driver}} {{(index .IPAM.Config 0).Subnet}} {{(index .IPAM.Config 0).Gateway}}'
+# Must print: bridge 172.30.241.0/29 172.30.241.1
+
+RUNNER_BR_IF="br-$(sudo docker network inspect onlinejudge-runner-net --format '{{.Id}}' | cut -c1-12)"
+ip -4 addr show dev "$RUNNER_BR_IF" | grep -F "172.30.241.1"
+sudo ufw default deny incoming
+sudo ufw allow in on "$RUNNER_BR_IF" proto tcp from 172.30.241.2 to 172.30.241.1 port 8080 comment 'backend-to-host-runner'
+sudo ufw status numbered
+```
+- `onlinejudge-runner.service` enforces `ExecStartPre=/usr/bin/node /opt/onlinejudge/current/runner/server.js --preflight`, verifying `172.30.241.1` is actively assigned on a host interface before startup (`After=docker.service` alone is insufficient).
+- **Authenticated backend-to-runner & negative connectivity checks** (uses existing `RUNNER_API_SECRET` inside the running `backend` container; never exposes the secret in shell arguments or output):
+  ```bash
+  # 1. Positive /health + /api/v1/status auth matrix from backend (172.30.241.2 -> 172.30.241.1:8080)
+  sudo docker compose --env-file /opt/onlinejudge/env/compose.prod.env -f /opt/onlinejudge/docker-compose.prod.yml exec -T backend node -e '
+    const assert = require("node:assert/strict");
+    (async () => {
+      const base = process.env.RUNNER_BASE_URL;
+      const secret = process.env.RUNNER_API_SECRET;
+      assert.equal((await fetch(`${base}/health`)).status, 200);
+      assert.equal((await fetch(`${base}/api/v1/status`)).status, 401);
+      assert.equal((await fetch(`${base}/api/v1/status`, { headers: { Authorization: "Bearer wrong-secret" } })).status, 401);
+      const okRes = await fetch(`${base}/api/v1/status`, { headers: { Authorization: `Bearer ${secret}` } });
+      assert.equal(okRes.status, 200);
+      const st = await okRes.json();
+      assert.equal(st.status, "ok");
+      assert.equal(st.startup_cleanup_verified, true);
+      assert.equal(st.cleanup_failed, false);
+      assert.equal(st.accepting_jobs, true);
+      assert.equal(st.active_jobs, 0);
+      assert.equal(st.cleanup_pending, false);
+      assert.equal(st.jobs_started, 0);
+      assert.equal(typeof st.runner_instance_id, "string");
+      console.log("PASS: backend -> runner /health (200), unauth/bad-auth (401), valid auth (200) & lifecycle fields");
+    })().catch((e) => { console.error(e); process.exit(1); });
+  '
+  # 2. Negative checks: bind specificity, network isolation, no published runner port, external/NSG closed
+  ss -tlnp | grep ':8080'
+  sudo docker network inspect onlinejudge-runner-net --format '{{range .Containers}}{{.Name}} {{.IPv4Address}}{{println}}{{end}}'
+  sudo docker run --rm --network onlinejudge_proxy-net alpine/curl:8.11.1 -sS --max-time 3 http://172.30.241.1:8080/health && { echo "FAIL: proxy-net reached runner" >&2; exit 1; } || echo "PASS: proxy-net blocked from runner 8080"
+  ```
+
+### Atomic Installation & Coordinated Rollback
+- Stop `backend` and `onlinejudge-runner.service` first (`install-runner.sh` refuses activation if either is active):
+  ```bash
+  sudo bash /opt/onlinejudge/deploy/scripts/install-runner.sh \
+    --image "$RUNNER_IMAGE" \
+    --backend-image "$BACKEND_IMAGE" \
+    --unit-src /opt/onlinejudge/deploy/systemd/onlinejudge-runner.service
+  ```
+- Coordinated rollback (restores prior runner release, unit/config/backend image/Compose — without altering `/opt/onlinejudge/env/*.prod.env` secrets or restoring the broken Docker cgroup remount architecture):
+  ```bash
+  sudo docker compose --env-file /opt/onlinejudge/env/compose.prod.env -f /opt/onlinejudge/docker-compose.prod.yml stop backend
+  sudo systemctl stop onlinejudge-runner.service
+  sudo bash /opt/onlinejudge/deploy/scripts/install-runner.sh --rollback --unit-src /opt/onlinejudge/deploy/systemd/onlinejudge-runner.service
+  # Verify /opt/onlinejudge/env/{runner,backend,compose}.prod.env and docker-compose.prod.yml match the target revision before starting services
+  ```
+
+### Persistent Cleanup-Failure State & 8-Step Operator Recovery
+Unresolved cleanup failures during startup, execution, or graceful shutdown are persisted atomically to `/opt/onlinejudge/state/cleanup-failure.json` (`0600 oj-runner:oj-runner`, containing no source code, hidden tests, or credentials). Ordinary `systemctl restart` or release swaps **do not** clear this file and keep admission blocked (`cleanup_failed: true`). (Abrupt `SIGKILL` or power loss can bypass shutdown persistence; startup verification still inspects live leftover cgroups and workspaces.)
+
+Required 8-step recovery procedure:
+1. Stop backend (`sudo docker compose --env-file /opt/onlinejudge/env/compose.prod.env -f /opt/onlinejudge/docker-compose.prod.yml stop backend`).
+2. Stop runner (`sudo systemctl stop onlinejudge-runner.service`).
+3. Inspect for residual sandbox processes (`ps -ef | grep -E 'nsjail|65534'`).
+4. Inspect and clean delegated job cgroups (`ls -la /sys/fs/cgroup/system.slice/onlinejudge-runner.service/oj-jobs`).
+5. Inspect and clean leftover workspaces (`ls -la /opt/onlinejudge/jobs`).
+6. Inspect `/opt/onlinejudge/state/cleanup-failure.json` and confirm the underlying failure is resolved.
+7. Explicitly acknowledge clean host recovery (refuses if any `job-*` cgroup or workspace remains):
+   ```bash
+   sudo -u oj-runner env RUNNER_STATE_DIR=/opt/onlinejudge/state JOBS_DIR=/opt/onlinejudge/jobs \
+     CGROUP_PROFILE=ec2 EC2_CGROUP_SERVICE_PATH=/system.slice/onlinejudge-runner.service \
+     node /opt/onlinejudge/current/runner/src/cleanupState.js --acknowledge-recovery --confirm-clean-host
+   ```
+8. Start runner first, verify authenticated health (`node /opt/onlinejudge/current/runner/src/healthcheck.js`), then start `backend` (`docker-compose.verify.yml`).

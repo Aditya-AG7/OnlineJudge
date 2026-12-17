@@ -5,6 +5,13 @@ const { validateJobId } = require('./workspace');
 
 const REQUIRED_CONTROLLERS = Object.freeze(['cpu', 'memory', 'pids']);
 
+// Latched once per runtime configuration so post-evacuation calls never re-derive baseDir from oj-daemon.
+const latchedBaseCgroups = new Map();
+
+function resetLatchedBaseCgroups() {
+  latchedBaseCgroups.clear();
+}
+
 class CgroupError extends Error {
   constructor(code, message, cause) {
     super(message);
@@ -239,32 +246,179 @@ async function enableSubtreeControllers(cgroupDir, required = REQUIRED_CONTROLLE
   }
 }
 
+function normalizePosixCgroupRelPath(rawPath, errorCode = 'CGROUP_INVALID_SERVICE_PATH') {
+  if (typeof rawPath !== 'string' || rawPath.trim() === '' || rawPath.includes('\0')) {
+    throw new CgroupError(errorCode, 'Cgroup relative path must be a non-empty string');
+  }
+  const slashNormalized = rawPath.trim().replace(/\\/g, '/');
+  const rawSegments = slashNormalized.split('/').filter(Boolean);
+  if (rawSegments.some((seg) => seg === '.' || seg === '..')) {
+    throw new CgroupError(errorCode, `Cgroup path must not contain relative traversal segments: "${rawPath}"`);
+  }
+  const normalized = path.posix.normalize(
+    slashNormalized.startsWith('/') ? slashNormalized : `/${slashNormalized}`
+  );
+  if (normalized.length > 1 && normalized.endsWith('/')) {
+    return normalized.slice(0, -1);
+  }
+  return normalized;
+}
+
+function validateProductionServiceSubtree(selfRelRaw, profile) {
+  const normalizedSelf = normalizePosixCgroupRelPath(selfRelRaw, 'CGROUP_OUTSIDE_SERVICE_SUBTREE');
+  const daemonSeg = profile.daemonSubdir;
+  const jobsSeg = profile.jobsSubdir;
+
+  if (profile.servicePath) {
+    const normalizedService = normalizePosixCgroupRelPath(
+      profile.servicePath,
+      'CGROUP_INVALID_SERVICE_PATH'
+    );
+    if (normalizedService === '/') {
+      throw new CgroupError(
+        'CGROUP_EC2_NO_DELEGATED_PATH',
+        'Production cgroup profile requires a delegated systemd service cgroup path (not root "/")'
+      );
+    }
+    const serviceSegments = normalizedService.split('/').filter(Boolean);
+    if (serviceSegments.includes(daemonSeg) || serviceSegments.includes(jobsSeg)) {
+      throw new CgroupError(
+        'CGROUP_NESTED_DAEMON_PATH',
+        `Configured service cgroup path "${normalizedService}" must not contain "${daemonSeg}" or "${jobsSeg}"`
+      );
+    }
+
+    if (normalizedSelf === '/') {
+      throw new CgroupError(
+        'CGROUP_EC2_NO_DELEGATED_PATH',
+        'Process is in root cgroup "/"; expected delegated systemd service cgroup'
+      );
+    }
+
+    const expectedDaemonRel = path.posix.join(normalizedService, daemonSeg);
+    const selfSegments = normalizedSelf.split('/').filter(Boolean);
+    if (
+      normalizedSelf.startsWith(`${expectedDaemonRel}/`) ||
+      selfSegments.filter((s) => s === daemonSeg).length > 1
+    ) {
+      throw new CgroupError(
+        'CGROUP_NESTED_DAEMON_PATH',
+        `Process cgroup "${normalizedSelf}" indicates recursive daemon cgroup nesting under "${normalizedService}"`
+      );
+    }
+
+    if (normalizedSelf !== normalizedService && normalizedSelf !== expectedDaemonRel) {
+      throw new CgroupError(
+        'CGROUP_OUTSIDE_SERVICE_SUBTREE',
+        `Process cgroup "${normalizedSelf}" is outside expected delegated service subtree "${normalizedService}"`
+      );
+    }
+
+    return normalizedService;
+  }
+
+  if (normalizedSelf === '/') {
+    throw new CgroupError(
+      'CGROUP_EC2_NO_DELEGATED_PATH',
+      'EC2 cgroup profile requires a delegated systemd service cgroup path (not root "/")'
+    );
+  }
+  const selfSegments = normalizedSelf.split('/').filter(Boolean);
+  if (selfSegments.includes(daemonSeg) || selfSegments.includes(jobsSeg)) {
+    throw new CgroupError(
+      'CGROUP_NESTED_DAEMON_PATH',
+      `Initial process cgroup "${normalizedSelf}" already contains "${daemonSeg}" or "${jobsSeg}"`
+    );
+  }
+  return normalizedSelf;
+}
+
+function buildLatchedCacheKey(profile, options) {
+  return JSON.stringify([
+    profile.name,
+    profile.cgroupRoot,
+    profile.servicePath || '',
+    profile.jobsSubdir,
+    profile.daemonSubdir,
+    options.mountsPath || '/proc/mounts',
+    options.selfCgroupPath || '/proc/self/cgroup',
+  ]);
+}
+
 async function resolveBaseCgroupDir(profile, options = {}) {
+  const canUseCache = !options.disableCache && !options.selfRelPath;
+  const cacheKey = canUseCache ? buildLatchedCacheKey(profile, options) : null;
   const selfRelPath =
     options.selfRelPath || (await readSelfCgroupRelPath(options.selfCgroupPath));
 
-  if (profile.requireDelegatedSubtree) {
-    const rel = profile.servicePath || selfRelPath;
-    if (!rel || rel === '/') {
-      throw new CgroupError(
-        'CGROUP_EC2_NO_DELEGATED_PATH',
-        'EC2 cgroup profile requires a delegated systemd service cgroup path (not root "/")'
+  if (canUseCache && latchedBaseCgroups.has(cacheKey)) {
+    const latched = latchedBaseCgroups.get(cacheKey);
+    if (profile.requireDelegatedSubtree) {
+      const normalizedSelf = normalizePosixCgroupRelPath(
+        selfRelPath,
+        'CGROUP_OUTSIDE_SERVICE_SUBTREE'
       );
+      const expectedDaemonRel = path.posix.join(latched.serviceRelPath, profile.daemonSubdir);
+      const selfSegments = normalizedSelf.split('/').filter(Boolean);
+      if (
+        normalizedSelf.startsWith(`${expectedDaemonRel}/`) ||
+        selfSegments.filter((s) => s === profile.daemonSubdir).length > 1
+      ) {
+        throw new CgroupError(
+          'CGROUP_NESTED_DAEMON_PATH',
+          `Process cgroup "${normalizedSelf}" drifted into nested daemon cgroup`
+        );
+      }
+      if (normalizedSelf !== latched.serviceRelPath && normalizedSelf !== expectedDaemonRel) {
+        throw new CgroupError(
+          'CGROUP_OUTSIDE_SERVICE_SUBTREE',
+          `Process cgroup "${normalizedSelf}" is outside latched service subtree "${latched.serviceRelPath}"`
+        );
+      }
     }
-    const cleanRel = rel.replace(/^\/+/, '');
-    return path.join(profile.cgroupRoot, cleanRel);
+    return latched.baseDir;
   }
 
-  if (!selfRelPath || selfRelPath === '/') {
-    return profile.cgroupRoot;
+  let resolvedBaseDir;
+  let resolvedServiceRelPath = '/';
+
+  if (profile.requireDelegatedSubtree) {
+    resolvedServiceRelPath = validateProductionServiceSubtree(selfRelPath, profile);
+    const cleanRel = resolvedServiceRelPath.replace(/^\/+/, '');
+    resolvedBaseDir = path.join(profile.cgroupRoot, cleanRel);
+  } else if (!selfRelPath || selfRelPath === '/') {
+    resolvedBaseDir = profile.cgroupRoot;
+  } else {
+    const normalizedLocalSelf = normalizePosixCgroupRelPath(
+      selfRelPath,
+      'CGROUP_INVALID_SERVICE_PATH'
+    );
+    const daemonSuffix = `/${profile.daemonSubdir}`;
+    const trimmedLocalSelf = normalizedLocalSelf.endsWith(daemonSuffix)
+      ? normalizedLocalSelf.slice(0, -daemonSuffix.length) || '/'
+      : normalizedLocalSelf;
+    if (trimmedLocalSelf === '/') {
+      resolvedBaseDir = profile.cgroupRoot;
+    } else {
+      const candidate = path.join(profile.cgroupRoot, trimmedLocalSelf.replace(/^\/+/, ''));
+      try {
+        await fs.access(path.join(candidate, 'cgroup.controllers'));
+        resolvedBaseDir = candidate;
+        resolvedServiceRelPath = trimmedLocalSelf;
+      } catch {
+        resolvedBaseDir = profile.cgroupRoot;
+      }
+    }
   }
-  const candidate = path.join(profile.cgroupRoot, selfRelPath.replace(/^\/+/, ''));
-  try {
-    await fs.access(path.join(candidate, 'cgroup.controllers'));
-    return candidate;
-  } catch {
-    return profile.cgroupRoot;
+
+  if (canUseCache) {
+    latchedBaseCgroups.set(cacheKey, {
+      baseDir: resolvedBaseDir,
+      serviceRelPath: resolvedServiceRelPath,
+    });
   }
+
+  return resolvedBaseDir;
 }
 
 async function prepareJobsCgroupParent(options = {}) {
@@ -280,8 +434,11 @@ async function prepareJobsCgroupParent(options = {}) {
   const needsEnableOnBase = REQUIRED_CONTROLLERS.some(
     (c) => !subtreeCurrent.includes(c)
   );
-  if (needsEnableOnBase) {
+  const basePids = await readPids(baseDir);
+  if (needsEnableOnBase || basePids.length > 0) {
     await evacuateInternalProcesses(baseDir, profile.daemonSubdir);
+  }
+  if (needsEnableOnBase) {
     await enableSubtreeControllers(baseDir);
   }
 
@@ -505,10 +662,12 @@ async function readCgroupTelemetry(jobCgroupDir) {
 module.exports = {
   REQUIRED_CONTROLLERS,
   CgroupError,
+  resetLatchedBaseCgroups,
   getCgroupProfile,
   detectCgroupV2Mount,
   readSelfCgroupRelPath,
   verifyControllers,
+  resolveBaseCgroupDir,
   prepareJobsCgroupParent,
   createJobCgroup,
   killCgroupProcesses,
