@@ -215,41 +215,267 @@ function startRunnerServer({ env = process.env } = {}) {
   return { app, server, bindConfig, shutdown, startupState };
 }
 
-function verifyBindHostInterface(host, interfacesFn = os.networkInterfaces) {
-  if (host === '0.0.0.0' || host === '::' || host === '::0' || host === 'localhost') {
-    return { ok: true, assignedAddresses: [] };
-  }
-
-  const ifaces = interfacesFn() || {};
+async function verifyBindHostInterface(
+  host,
+  {
+    interfacesFn = os.networkInterfaces,
+    createServerFn = net.createServer,
+    timeoutMs = 3000,
+  } = {}
+) {
   const assignedAddresses = [];
-  for (const entries of Object.values(ifaces)) {
-    if (!Array.isArray(entries)) continue;
-    for (const entry of entries) {
-      if (entry && typeof entry.address === 'string') {
-        assignedAddresses.push(entry.address);
+  try {
+    const ifaces = interfacesFn() || {};
+    for (const entries of Object.values(ifaces)) {
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (entry && typeof entry.address === 'string') {
+          assignedAddresses.push(entry.address);
+        }
       }
     }
+  } catch {
+    // Interface enumeration is diagnostic only.
   }
 
-  if (!assignedAddresses.includes(host)) {
-    throw new Error(
-      `Configured RUNNER_HOST "${host}" is not assigned to any host network interface (assigned: ${
-        assignedAddresses.join(', ') || 'none'
-      }). Verify persistent runner bridge network is present.`
-    );
-  }
+  const effectiveTimeoutMs =
+    Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : 3000;
+  const requireExactIpMatch = net.isIP(host) !== 0 && !WILDCARD_HOSTS.has(host);
 
-  return { ok: true, assignedAddresses };
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timedOut = false;
+    let closing = false;
+    let server = null;
+    let timer = null;
+
+    const cleanupTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const finishResolve = (value) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimer();
+      resolve(value);
+    };
+
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimer();
+      reject(err);
+    };
+
+    const attemptLateClose = () => {
+      if (!server || typeof server.close !== 'function') return;
+      try {
+        server.close(() => {});
+      } catch {
+        // Ignore cleanup exceptions after timeout or error settlement
+      }
+    };
+
+    const closeServerWithCallback = (onClosed) => {
+      if (!server || closing) return;
+      closing = true;
+      try {
+        server.close((closeErr) => {
+          onClosed(closeErr || null);
+        });
+      } catch (syncCloseErr) {
+        onClosed(syncCloseErr);
+      }
+    };
+
+    const buildCombinedFailureError = (primaryErr, closeErr) => {
+      const closeCodePart = closeErr?.code ? ` (${closeErr.code})` : '';
+      const closeDetail = closeErr?.message || String(closeErr);
+      const combined = new AggregateError(
+        [primaryErr, closeErr],
+        `${primaryErr.message} Socket cleanup also failed${closeCodePart} (${closeDetail}).`
+      );
+      if (primaryErr?.code) combined.code = primaryErr.code;
+      combined.cleanupErrorCode = closeErr?.code || null;
+      combined.cause = closeErr;
+      return combined;
+    };
+
+    timer = setTimeout(() => {
+      timedOut = true;
+      const timeoutErr = new Error(
+        `Configured RUNNER_HOST "${host}" timed out during TCP bind verification after ${effectiveTimeoutMs}ms. Verify the persistent runner bridge address is assigned.`
+      );
+      timeoutErr.code = 'ETIMEDOUT';
+      finishReject(timeoutErr);
+      attemptLateClose();
+    }, effectiveTimeoutMs);
+
+    try {
+      server = createServerFn((socket) => {
+        try {
+          if (socket && typeof socket.destroy === 'function') {
+            socket.destroy();
+          }
+        } catch {
+          // Ignore errors destroying unexpected connections
+        }
+      });
+    } catch (createErr) {
+      const codeSuffix = createErr?.code ? ` (${createErr.code})` : '';
+      const detail = createErr?.message || String(createErr);
+      const err = new Error(
+        `Configured RUNNER_HOST "${host}" failed TCP bind verification${codeSuffix}: unable to create probe socket (${detail}).`
+      );
+      if (createErr?.code) err.code = createErr.code;
+      finishReject(err);
+      return;
+    }
+
+    if (!server || typeof server.on !== 'function' || typeof server.listen !== 'function') {
+      finishReject(
+        new Error(
+          `Configured RUNNER_HOST "${host}" failed TCP bind verification: invalid probe server instance.`
+        )
+      );
+      return;
+    }
+
+    // Keep error handler attached throughout probe lifetime to prevent unhandled error events after timeout/settlement.
+    server.on('error', (listenErr) => {
+      if (timedOut || settled) {
+        return;
+      }
+      const codePart = listenErr?.code ? ` (${listenErr.code})` : '';
+      const detail = listenErr?.message || String(listenErr || 'Unknown socket error');
+      const err = new Error(
+        `Configured RUNNER_HOST "${host}" failed TCP bind verification${codePart}. Verify the persistent runner bridge address is assigned (${detail}).`
+      );
+      if (listenErr?.code) err.code = listenErr.code;
+      attemptLateClose();
+      finishReject(err);
+    });
+
+    server.once('listening', () => {
+      if (timedOut || settled) {
+        attemptLateClose();
+        return;
+      }
+
+      let bound;
+      try {
+        bound = typeof server.address === 'function' ? server.address() : null;
+      } catch (addrErr) {
+        const primaryErr = new Error(
+          `Configured RUNNER_HOST "${host}" failed to inspect bound socket address: ${addrErr?.message || addrErr}.`,
+          { cause: addrErr }
+        );
+        if (addrErr?.code) primaryErr.code = addrErr.code;
+
+        closeServerWithCallback((closeErr) => {
+          if (timedOut || settled) {
+            return;
+          }
+          if (closeErr) {
+            attemptLateClose();
+            finishReject(buildCombinedFailureError(primaryErr, closeErr));
+            return;
+          }
+          finishReject(primaryErr);
+        });
+        return;
+      }
+
+      const validBoundObject =
+        bound &&
+        typeof bound === 'object' &&
+        typeof bound.address === 'string' &&
+        bound.address.length > 0;
+      const addressMatches =
+        validBoundObject && (requireExactIpMatch ? bound.address === host : true);
+
+      if (!addressMatches) {
+        const observed =
+          bound && typeof bound === 'object' ? bound.address ?? 'unknown' : String(bound);
+        const mismatchErr = new Error(
+          `Configured RUNNER_HOST "${host}" TCP bind verification bound unexpected address "${observed}".`
+        );
+        mismatchErr.code = 'EUNEXPECTEDADDR';
+        closeServerWithCallback((closeErr) => {
+          if (timedOut || settled) {
+            return;
+          }
+          if (closeErr) {
+            attemptLateClose();
+            finishReject(buildCombinedFailureError(mismatchErr, closeErr));
+            return;
+          }
+          finishReject(mismatchErr);
+        });
+        return;
+      }
+
+      closeServerWithCallback((closeErr) => {
+        if (timedOut || settled) {
+          return;
+        }
+        if (closeErr) {
+          attemptLateClose();
+          const closeCodePart = closeErr?.code ? ` (${closeErr.code})` : '';
+          const closeDetail = closeErr?.message || String(closeErr);
+          const wrappedCloseErr = new Error(
+            `Configured RUNNER_HOST "${host}" TCP bind succeeded, but closing verification socket failed${closeCodePart} (${closeDetail}).`,
+            { cause: closeErr }
+          );
+          if (closeErr?.code) wrappedCloseErr.code = closeErr.code;
+          finishReject(wrappedCloseErr);
+          return;
+        }
+        finishResolve({
+          ok: true,
+          assignedAddresses,
+          boundAddress: bound.address,
+          boundPort: bound.port ?? null,
+        });
+      });
+    });
+
+    try {
+      server.listen({
+        host,
+        port: 0,
+        exclusive: true,
+      });
+    } catch (syncListenErr) {
+      const codePart = syncListenErr?.code ? ` (${syncListenErr.code})` : '';
+      const detail = syncListenErr?.message || String(syncListenErr);
+      const err = new Error(
+        `Configured RUNNER_HOST "${host}" failed TCP bind verification${codePart}. Verify the persistent runner bridge address is assigned (${detail}).`
+      );
+      if (syncListenErr?.code) err.code = syncListenErr.code;
+      attemptLateClose();
+      finishReject(err);
+    }
+  });
 }
 
-function runRunnerStartupPreflight({
+async function runRunnerStartupPreflight({
   env = process.env,
   interfacesFn = os.networkInterfaces,
+  createServerFn = net.createServer,
+  bindTimeoutMs = 3000,
   fsModule = fs,
 } = {}) {
   const bindConfig = resolveRunnerBindConfig(env);
   resolveShutdownGraceMs(env);
-  verifyBindHostInterface(bindConfig.host, interfacesFn);
+  await verifyBindHostInterface(bindConfig.host, {
+    interfacesFn,
+    createServerFn,
+    timeoutMs: bindTimeoutMs,
+  });
 
   if (bindConfig.isProduction) {
     const baseDir = path.resolve(env.ONLINEJUDGE_BASE_DIR || '/opt/onlinejudge/current');
@@ -274,18 +500,33 @@ function runRunnerStartupPreflight({
   return { ok: true, bindConfig };
 }
 
+async function runPreflightCli({
+  preflightFn = runRunnerStartupPreflight,
+  log = console.log,
+  error = console.error,
+} = {}) {
+  try {
+    const result = await preflightFn();
+    log(
+      `Runner preflight verified (host=${result.bindConfig.host}, port=${result.bindConfig.port})`
+    );
+    return 0;
+  } catch (err) {
+    error(`Runner preflight failed: ${err?.message || 'Unknown error'}`);
+    return 1;
+  }
+}
+
 if (require.main === module) {
   if (process.argv.includes('--preflight')) {
-    try {
-      const result = runRunnerStartupPreflight();
-      console.log(
-        `Runner preflight verified (host=${result.bindConfig.host}, port=${result.bindConfig.port})`
-      );
-      process.exit(0);
-    } catch (err) {
-      console.error(`Runner preflight failed: ${err?.message || 'Unknown error'}`);
-      process.exit(1);
-    }
+    runPreflightCli()
+      .then((code) => {
+        process.exitCode = code;
+      })
+      .catch((err) => {
+        console.error(`Runner preflight failed: ${err?.message || 'Unknown error'}`);
+        process.exitCode = 1;
+      });
   } else {
     startRunnerServer();
   }
@@ -295,6 +536,7 @@ app.resolveRunnerBindConfig = resolveRunnerBindConfig;
 app.resolveShutdownGraceMs = resolveShutdownGraceMs;
 app.verifyBindHostInterface = verifyBindHostInterface;
 app.runRunnerStartupPreflight = runRunnerStartupPreflight;
+app.runPreflightCli = runPreflightCli;
 app.createRunnerShutdownHandler = createRunnerShutdownHandler;
 app.startRunnerServer = startRunnerServer;
 

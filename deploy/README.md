@@ -93,10 +93,15 @@ Production environment files live strictly in `/opt/onlinejudge/env/` (`0700 roo
 Use [`deploy/docker-compose.verify.yml`](../deploy/docker-compose.verify.yml) **only** for private Phase 11.1 verification (never in public deployment). Caddy does **not** start during initial private verification.
 
 ```bash
-# 1. Start the host-native runner first and verify operational health
+# 1. Start the host-native runner first and verify operational health (loads secret via protected systemd EnvironmentFile; never expand secrets into CLI arguments)
 sudo systemctl start onlinejudge-runner.service
-sudo -u oj-runner env $(sudo grep -E '^(RUNNER_HOST|RUNNER_PORT|RUNNER_API_SECRET)=' /opt/onlinejudge/env/runner.prod.env) \
-  node /opt/onlinejudge/current/runner/src/healthcheck.js
+sudo systemd-run --wait --pipe --collect \
+  -p User=oj-runner -p Group=oj-runner \
+  -p EnvironmentFile=/opt/onlinejudge/env/runner.prod.env \
+  -p Environment="PORT=8080" \
+  -p Environment="RUNNER_HOST=172.30.241.1" \
+  -p Environment="RUNNER_HEALTHCHECK_HOST=172.30.241.1" \
+  /usr/bin/node /opt/onlinejudge/current/runner/src/healthcheck.js
 
 # 2. Start ONLY backend bound solely to 127.0.0.1:5000
 sudo docker compose --env-file /opt/onlinejudge/env/compose.prod.env \
@@ -602,7 +607,7 @@ sudo ufw default deny incoming
 sudo ufw allow in on "$RUNNER_BR_IF" proto tcp from 172.30.241.2 to 172.30.241.1 port 8080 comment 'backend-to-host-runner'
 sudo ufw status numbered
 ```
-- `onlinejudge-runner.service` enforces `ExecStartPre=/usr/bin/node /opt/onlinejudge/current/runner/server.js --preflight`, verifying `172.30.241.1` is actively assigned on a host interface before startup (`After=docker.service` alone is insufficient).
+- `onlinejudge-runner.service` enforces `ExecStartPre=/usr/bin/node /opt/onlinejudge/current/runner/server.js --preflight` (`After=docker.service` alone is insufficient). Because an empty Docker bridge (`onlinejudge-runner-net`) can be administratively `UP` (`NO-CARRIER`) while operationally `down`, `os.networkInterfaces()` may omit `172.30.241.1`; the preflight therefore uses interface enumeration strictly as diagnostic metadata and verifies bind availability using an actual temporary TCP bind (`{ host: '172.30.241.1', port: 0, exclusive: true }`) followed by clean socket closure. This allows `onlinejudge-runner.service` to start cleanly before `backend` without any bridge activation container, while keeping the live HTTP listener strictly restricted to `172.30.241.1:8080`. Live Azure startup verification remains mandatory.
 - **Authenticated backend-to-runner & negative connectivity checks** (uses existing `RUNNER_API_SECRET` inside the running `backend` container; never exposes the secret in shell arguments or output):
   ```bash
   # 1. Positive /health + /api/v1/status auth matrix from backend (172.30.241.2 -> 172.30.241.1:8080)

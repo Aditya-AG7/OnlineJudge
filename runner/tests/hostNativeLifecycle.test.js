@@ -1,5 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { spawn } = require('node:child_process');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -19,6 +21,7 @@ const {
   resolveShutdownGraceMs,
   verifyBindHostInterface,
   runRunnerStartupPreflight,
+  runPreflightCli,
   createRunnerShutdownHandler,
 } = runnerApp;
 
@@ -294,17 +297,252 @@ test('Host-native systemd unit, installer, and Compose files preserve required i
   assert.match(composeVerifyText, /127\.0\.0\.1:5000:5000/);
 });
 
-test('verifyBindHostInterface and runRunnerStartupPreflight enforce assigned bridge address before service startup', async () => {
-  const fakeIfaces = () => ({
+test('verifyBindHostInterface and runRunnerStartupPreflight verify real TCP binding and tolerate absent interface enumeration', async () => {
+  const createMockSocketFactory = ({
+    boundAddress = '172.30.241.1',
+    boundPort = 43947,
+    listenError = null,
+    syncListenError = null,
+    syncCreateError = null,
+    closeError = null,
+    neverEmit = false,
+    delayedListeningMs = null,
+    delayCloseCompletion = false,
+    simulateUnexpectedConnection = false,
+  } = {}) => {
+    const state = {
+      listenArgs: [],
+      closeCalls: 0,
+      closed: false,
+      listening: false,
+      connectionDestroyed: false,
+      triggerCloseFinish: null,
+      emitLateError: null,
+      server: null,
+    };
+
+    const createServerFn = (onConnection) => {
+      if (syncCreateError) {
+        throw syncCreateError;
+      }
+      const srv = new EventEmitter();
+      state.server = srv;
+      srv.listening = false;
+      srv.closeAllConnections = () => {};
+      srv.address = () => ({ address: boundAddress, family: 'IPv4', port: boundPort });
+      srv.listen = (opts) => {
+        state.listenArgs.push(opts);
+        if (syncListenError) {
+          throw syncListenError;
+        }
+        if (neverEmit) {
+          if (delayedListeningMs !== null) {
+            const t = setTimeout(() => {
+              state.listening = true;
+              srv.listening = true;
+              srv.emit('listening');
+              // Ensure delayed error emission after settlement never triggers unhandled error
+              srv.emit('error', Object.assign(new Error('late error after close'), { code: 'ECONNRESET' }));
+            }, delayedListeningMs);
+            t.unref?.();
+          }
+          return srv;
+        }
+        queueMicrotask(() => {
+          if (listenError) {
+            srv.emit('error', listenError);
+            return;
+          }
+          state.listening = true;
+          srv.listening = true;
+          if (simulateUnexpectedConnection && typeof onConnection === 'function') {
+            onConnection({
+              destroy: () => {
+                state.connectionDestroyed = true;
+              },
+            });
+          }
+          srv.emit('listening');
+        });
+        return srv;
+      };
+      srv.close = (cb) => {
+        state.closeCalls += 1;
+        state.listening = false;
+        srv.listening = false;
+        const finish = () => {
+          state.closed = true;
+          if (typeof cb === 'function') cb(closeError || undefined);
+        };
+        if (delayCloseCompletion) {
+          state.triggerCloseFinish = finish;
+        } else {
+          queueMicrotask(finish);
+        }
+      };
+      return srv;
+    };
+
+    return { createServerFn, state };
+  };
+
+  const ifacesWithBridge = () => ({
     lo: [{ address: '127.0.0.1', family: 'IPv4' }],
     'br-runner': [{ address: '172.30.241.1', family: 'IPv4' }],
   });
+  const ifacesWithoutBridge = () => ({
+    lo: [{ address: '127.0.0.1', family: 'IPv4' }],
+    eth0: [{ address: '10.0.0.4', family: 'IPv4' }],
+  });
 
-  assert.equal(verifyBindHostInterface('172.30.241.1', fakeIfaces).ok, true);
-  assert.throws(
-    () => verifyBindHostInterface('172.30.241.99', fakeIfaces),
-    /not assigned to any host network interface/
+  // 1. Address in interface enumeration + TCP bind succeeds (+ verifies exclusive port 0 bind & connection destroy)
+  const okWithIface = createMockSocketFactory({ simulateUnexpectedConnection: true });
+  const r1 = await verifyBindHostInterface('172.30.241.1', {
+    interfacesFn: ifacesWithBridge,
+    createServerFn: okWithIface.createServerFn,
+  });
+  assert.equal(r1.ok, true);
+  assert.deepEqual(r1.assignedAddresses, ['127.0.0.1', '172.30.241.1']);
+  assert.deepEqual(okWithIface.state.listenArgs[0], { host: '172.30.241.1', port: 0, exclusive: true });
+  assert.equal(okWithIface.state.connectionDestroyed, true);
+  assert.equal(okWithIface.state.closed, true);
+
+  // 2. Azure regression: address absent from interface enumeration (NO-CARRIER bridge), TCP bind succeeds
+  const okWithoutIface = createMockSocketFactory();
+  const r2 = await verifyBindHostInterface('172.30.241.1', {
+    interfacesFn: ifacesWithoutBridge,
+    createServerFn: okWithoutIface.createServerFn,
+  });
+  assert.equal(r2.ok, true);
+  assert.equal(okWithoutIface.state.closed, true);
+
+  // 3. Present in interfaces, but TCP bind fails with EADDRNOTAVAIL -> must reject
+  const failWithIface = createMockSocketFactory({
+    listenError: Object.assign(new Error('listen EADDRNOTAVAIL: address not available'), { code: 'EADDRNOTAVAIL' }),
+  });
+  await assert.rejects(
+    verifyBindHostInterface('172.30.241.1', {
+      interfacesFn: ifacesWithBridge,
+      createServerFn: failWithIface.createServerFn,
+    }),
+    /failed TCP bind verification \(EADDRNOTAVAIL\)/
   );
+
+  // 4. Absent from interfaces AND TCP bind fails -> must reject
+  const failWithoutIface = createMockSocketFactory({
+    listenError: Object.assign(new Error('listen EADDRNOTAVAIL: address not available'), { code: 'EADDRNOTAVAIL' }),
+  });
+  await assert.rejects(
+    verifyBindHostInterface('172.30.241.99', {
+      interfacesFn: ifacesWithoutBridge,
+      createServerFn: failWithoutIface.createServerFn,
+    }),
+    /EADDRNOTAVAIL/
+  );
+
+  // 5. Interface enumeration throws, actual TCP bind succeeds -> succeeds cleanly
+  const okThrowingIface = createMockSocketFactory();
+  const r5 = await verifyBindHostInterface('172.30.241.1', {
+    interfacesFn: () => {
+      throw new Error('netlink unavailable');
+    },
+    createServerFn: okThrowingIface.createServerFn,
+  });
+  assert.equal(r5.ok, true);
+  assert.deepEqual(r5.assignedAddresses, []);
+
+  // 6. Socket binds cleanly, but close() fails -> rejects with cleanup error
+  const failClose = createMockSocketFactory({
+    closeError: Object.assign(new Error('close EIO failure'), { code: 'EIO' }),
+  });
+  await assert.rejects(
+    verifyBindHostInterface('172.30.241.1', {
+      interfacesFn: ifacesWithoutBridge,
+      createServerFn: failClose.createServerFn,
+    }),
+    /closing verification socket failed \(EIO\)/
+  );
+
+  // 7. Socket reports unexpected bound address -> closes socket and rejects
+  const wrongAddr = createMockSocketFactory({ boundAddress: '127.0.0.2' });
+  await assert.rejects(
+    verifyBindHostInterface('172.30.241.1', {
+      interfacesFn: ifacesWithoutBridge,
+      createServerFn: wrongAddr.createServerFn,
+    }),
+    /unexpected address "127\.0\.0\.2"/
+  );
+  assert.equal(wrongAddr.state.closed, true);
+
+  // 8. Binding times out
+  const hungBind = createMockSocketFactory({ neverEmit: true });
+  await assert.rejects(
+    verifyBindHostInterface('172.30.241.1', {
+      interfacesFn: ifacesWithoutBridge,
+      createServerFn: hungBind.createServerFn,
+      timeoutMs: 25,
+    }),
+    /timed out during TCP bind verification/
+  );
+
+  // 9. Delayed listening event after timeout must close socket so no listening socket leaks
+  const delayedBind = createMockSocketFactory({ neverEmit: true, delayedListeningMs: 45 });
+  await assert.rejects(
+    verifyBindHostInterface('172.30.241.1', {
+      interfacesFn: ifacesWithoutBridge,
+      createServerFn: delayedBind.createServerFn,
+      timeoutMs: 15,
+    }),
+    /timed out during TCP bind verification/
+  );
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(delayedBind.state.closeCalls >= 1);
+  assert.equal(delayedBind.state.listening, false);
+
+  // 10. Synchronous exception from createServerFn and server.listen()
+  const syncCreateFail = createMockSocketFactory({
+    syncCreateError: Object.assign(new Error('EMFILE too many fds'), { code: 'EMFILE' }),
+  });
+  await assert.rejects(
+    verifyBindHostInterface('172.30.241.1', {
+      interfacesFn: ifacesWithoutBridge,
+      createServerFn: syncCreateFail.createServerFn,
+    }),
+    /EMFILE/
+  );
+  const syncListenFail = createMockSocketFactory({
+    syncListenError: Object.assign(new Error('EACCES sync listen denied'), { code: 'EACCES' }),
+  });
+  await assert.rejects(
+    verifyBindHostInterface('172.30.241.1', {
+      interfacesFn: ifacesWithoutBridge,
+      createServerFn: syncListenFail.createServerFn,
+    }),
+    /EACCES/
+  );
+
+  // 11 & 12. Resolves ONLY after close() callback finishes
+  const delayedClose = createMockSocketFactory({ delayCloseCompletion: true });
+  let resolvedYet = false;
+  const closeWaitPromise = verifyBindHostInterface('172.30.241.1', {
+    interfacesFn: ifacesWithoutBridge,
+    createServerFn: delayedClose.createServerFn,
+  }).then((res) => {
+    resolvedYet = true;
+    return res;
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(resolvedYet, false, 'Must not resolve before server.close completes');
+  delayedClose.state.triggerCloseFinish();
+  const delayedCloseRes = await closeWaitPromise;
+  assert.equal(delayedCloseRes.ok, true);
+  assert.equal(delayedClose.state.closed, true);
+
+  // Real loopback TCP integration probe (binds and closes an actual OS socket without mocks)
+  const realLoopbackRes = await verifyBindHostInterface('127.0.0.1');
+  assert.equal(realLoopbackRes.ok, true);
+  assert.equal(realLoopbackRes.boundAddress, '127.0.0.1');
+  assert.ok(Number.isInteger(realLoopbackRes.boundPort) && realLoopbackRes.boundPort > 0);
 
   const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-preflight-'));
   try {
@@ -317,7 +555,9 @@ test('verifyBindHostInterface and runRunnerStartupPreflight enforce assigned bri
     await fs.mkdir(path.dirname(nsjailPath), { recursive: true });
     await fs.writeFile(nsjailPath, 'stub', { mode: 0o755 });
 
-    const preflightOk = runRunnerStartupPreflight({
+    // Full async production preflight succeeds even when bridge is omitted from os.networkInterfaces()
+    const prodMock = createMockSocketFactory();
+    const preflightOk = await runRunnerStartupPreflight({
       env: {
         NODE_ENV: 'production',
         RUNNER_HOST: '172.30.241.1',
@@ -327,13 +567,373 @@ test('verifyBindHostInterface and runRunnerStartupPreflight enforce assigned bri
         RUNNER_STATE_DIR: stateDir,
         NSJAIL_BIN: nsjailPath,
       },
-      interfacesFn: fakeIfaces,
+      interfacesFn: ifacesWithoutBridge,
+      createServerFn: prodMock.createServerFn,
     });
     assert.equal(preflightOk.ok, true);
     assert.equal(preflightOk.bindConfig.host, '172.30.241.1');
+
+    // 13. Production wildcard restriction remains enforced
+    await assert.rejects(
+      runRunnerStartupPreflight({
+        env: {
+          NODE_ENV: 'production',
+          RUNNER_HOST: '0.0.0.0',
+          PORT: '8080',
+          ONLINEJUDGE_BASE_DIR: currentDir,
+          JOBS_DIR: jobsDir,
+          RUNNER_STATE_DIR: stateDir,
+          NSJAIL_BIN: nsjailPath,
+        },
+      }),
+      /must not bind indiscriminately/
+    );
+
+    // 14. Missing nsjail binary / missing directory remain rejected
+    await assert.rejects(
+      runRunnerStartupPreflight({
+        env: {
+          NODE_ENV: 'production',
+          RUNNER_HOST: '172.30.241.1',
+          PORT: '8080',
+          ONLINEJUDGE_BASE_DIR: currentDir,
+          JOBS_DIR: jobsDir,
+          RUNNER_STATE_DIR: stateDir,
+          NSJAIL_BIN: path.join(currentDir, 'bin', 'missing-nsjail'),
+        },
+        interfacesFn: ifacesWithoutBridge,
+        createServerFn: createMockSocketFactory().createServerFn,
+      }),
+      /ENOENT|EACCES/
+    );
+
+    // 15. Supported development configurations remain functional
+    const devPreflight = await runRunnerStartupPreflight({
+      env: { NODE_ENV: 'development' },
+      interfacesFn: ifacesWithoutBridge,
+      createServerFn: createMockSocketFactory({ boundAddress: '0.0.0.0' }).createServerFn,
+    });
+    assert.equal(devPreflight.ok, true);
+    assert.equal(devPreflight.bindConfig.host, '0.0.0.0');
+
+    // 16. Async CLI preflight helper + real child process CLI execution (--preflight)
+    const cliLogs = [];
+    const cliErrs = [];
+    assert.equal(
+      await runPreflightCli({
+        preflightFn: async () => ({ ok: true, bindConfig: { host: '127.0.0.1', port: 8080 } }),
+        log: (m) => cliLogs.push(m),
+        error: (m) => cliErrs.push(m),
+      }),
+      0
+    );
+    assert.match(cliLogs[0], /Runner preflight verified \(host=127\.0\.0\.1, port=8080\)/);
+    assert.equal(
+      await runPreflightCli({
+        preflightFn: async () => {
+          throw new Error('bind probe failed');
+        },
+        log: (m) => cliLogs.push(m),
+        error: (m) => cliErrs.push(m),
+      }),
+      1
+    );
+    assert.match(cliErrs[0], /Runner preflight failed: bind probe failed/);
+
+    const runCliSubprocess = (extraEnv) =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [path.resolve(__dirname, '../server.js'), '--preflight'], {
+          env: { ...process.env, ...extraEnv },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (d) => {
+          stdout += d.toString('utf8');
+        });
+        child.stderr.on('data', (d) => {
+          stderr += d.toString('utf8');
+        });
+        child.on('error', reject);
+        child.on('close', (code) => resolve({ code, stdout, stderr }));
+      });
+
+    const cliSubOk = await runCliSubprocess({
+      NODE_ENV: 'production',
+      RUNNER_HOST: '127.0.0.1',
+      PORT: '8080',
+      ONLINEJUDGE_BASE_DIR: currentDir,
+      JOBS_DIR: jobsDir,
+      RUNNER_STATE_DIR: stateDir,
+      NSJAIL_BIN: nsjailPath,
+    });
+    assert.equal(cliSubOk.code, 0);
+    assert.match(cliSubOk.stdout, /Runner preflight verified \(host=127\.0\.0\.1, port=8080\)/);
+
+    const cliSubFail = await runCliSubprocess({
+      NODE_ENV: 'production',
+      RUNNER_HOST: '127.0.0.1',
+      PORT: '8080',
+      ONLINEJUDGE_BASE_DIR: path.join(tmpBase, 'nonexistent-dir'),
+      JOBS_DIR: jobsDir,
+      RUNNER_STATE_DIR: stateDir,
+      NSJAIL_BIN: nsjailPath,
+    });
+    assert.equal(cliSubFail.code, 1);
+    assert.match(cliSubFail.stderr, /Runner preflight failed:/);
   } finally {
     await fs.rm(tmpBase, { recursive: true, force: true });
   }
+});
+
+test('verifyBindHostInterface times out while waiting for socket close callback', async () => {
+  let closeCalls = 0;
+  const createServerFn = () => {
+    const srv = new EventEmitter();
+    srv.address = () => ({ address: '172.30.241.1', family: 'IPv4', port: 43001 });
+    srv.listen = () => {
+      queueMicrotask(() => srv.emit('listening'));
+      return srv;
+    };
+    srv.close = () => {
+      closeCalls += 1;
+      // Intentionally never invoke close callback
+    };
+    return srv;
+  };
+
+  await assert.rejects(
+    verifyBindHostInterface('172.30.241.1', {
+      interfacesFn: () => ({}),
+      createServerFn,
+      timeoutMs: 25,
+    }),
+    (err) => err.code === 'ETIMEDOUT' && /timed out during TCP bind verification/.test(err.message)
+  );
+  assert.ok(closeCalls >= 1);
+});
+
+test('verifyBindHostInterface attempts best-effort cleanup on timeout even when closing is already true', async () => {
+  let closeCalls = 0;
+  const createServerFn = () => {
+    const srv = new EventEmitter();
+    srv.address = () => ({ address: '172.30.241.1', family: 'IPv4', port: 43002 });
+    srv.listen = () => {
+      queueMicrotask(() => srv.emit('listening'));
+      return srv;
+    };
+    srv.close = () => {
+      closeCalls += 1;
+      // Hang initial close; timeout handler must still invoke best-effort cleanup again even though closing=true
+    };
+    return srv;
+  };
+
+  await assert.rejects(
+    verifyBindHostInterface('172.30.241.1', {
+      interfacesFn: () => ({}),
+      createServerFn,
+      timeoutMs: 25,
+    }),
+    { code: 'ETIMEDOUT' }
+  );
+  assert.equal(closeCalls, 2, 'Expected both initial close and timeout best-effort close');
+});
+
+test('verifyBindHostInterface preserves both unexpected bound address and close callback error', async () => {
+  let closeCalls = 0;
+  const createServerFn = () => {
+    const srv = new EventEmitter();
+    srv.address = () => ({ address: '127.0.0.2', family: 'IPv4', port: 43003 });
+    srv.listen = () => {
+      queueMicrotask(() => srv.emit('listening'));
+      return srv;
+    };
+    srv.close = (cb) => {
+      closeCalls += 1;
+      queueMicrotask(() => cb(Object.assign(new Error('EBADF close fail'), { code: 'EBADF' })));
+    };
+    return srv;
+  };
+
+  await assert.rejects(
+    verifyBindHostInterface('172.30.241.1', {
+      interfacesFn: () => ({}),
+      createServerFn,
+    }),
+    (err) =>
+      err instanceof AggregateError &&
+      err.code === 'EUNEXPECTEDADDR' &&
+      err.cleanupErrorCode === 'EBADF' &&
+      err.cause?.code === 'EBADF' &&
+      /127\.0\.0\.2/.test(err.message) &&
+      /EBADF/.test(err.message) &&
+      err.errors.length === 2
+  );
+  assert.ok(closeCalls >= 2);
+});
+
+test('verifyBindHostInterface preserves both address inspection error and close callback error', async () => {
+  let closeCalls = 0;
+  const createServerFn = () => {
+    const srv = new EventEmitter();
+    srv.address = () => {
+      throw Object.assign(new Error('getsockname EINVAL'), { code: 'EINVAL' });
+    };
+    srv.listen = () => {
+      queueMicrotask(() => srv.emit('listening'));
+      return srv;
+    };
+    srv.close = (cb) => {
+      closeCalls += 1;
+      queueMicrotask(() => cb(Object.assign(new Error('EIO close fail'), { code: 'EIO' })));
+    };
+    return srv;
+  };
+
+  await assert.rejects(
+    verifyBindHostInterface('172.30.241.1', {
+      interfacesFn: () => ({}),
+      createServerFn,
+    }),
+    (err) =>
+      err instanceof AggregateError &&
+      err.code === 'EINVAL' &&
+      err.cleanupErrorCode === 'EIO' &&
+      err.cause?.code === 'EIO' &&
+      /getsockname EINVAL/.test(err.message) &&
+      /EIO/.test(err.message) &&
+      err.errors.length === 2
+  );
+  assert.ok(closeCalls >= 2);
+});
+
+test('verifyBindHostInterface attempts cleanup and rejects on ordinary bind followed by close error', async () => {
+  let closeCalls = 0;
+  const createServerFn = () => {
+    const srv = new EventEmitter();
+    srv.address = () => ({ address: '172.30.241.1', family: 'IPv4', port: 43004 });
+    srv.listen = () => {
+      queueMicrotask(() => srv.emit('listening'));
+      return srv;
+    };
+    srv.close = (cb) => {
+      closeCalls += 1;
+      queueMicrotask(() => cb(Object.assign(new Error('EIO socket close error'), { code: 'EIO' })));
+    };
+    return srv;
+  };
+
+  await assert.rejects(
+    verifyBindHostInterface('172.30.241.1', {
+      interfacesFn: () => ({}),
+      createServerFn,
+    }),
+    (err) =>
+      err.code === 'EIO' &&
+      err.cause?.code === 'EIO' &&
+      /closing verification socket failed \(EIO\)/.test(err.message)
+  );
+  assert.ok(closeCalls >= 2);
+});
+
+test('verifyBindHostInterface triggers socket cleanup on late listening after timeout', async () => {
+  let closeCalls = 0;
+  let listening = false;
+  const createServerFn = () => {
+    const srv = new EventEmitter();
+    srv.address = () => ({ address: '172.30.241.1', family: 'IPv4', port: 43005 });
+    srv.listen = () => {
+      const t = setTimeout(() => {
+        listening = true;
+        srv.emit('listening');
+      }, 45);
+      t.unref?.();
+      return srv;
+    };
+    srv.close = (cb) => {
+      closeCalls += 1;
+      listening = false;
+      if (typeof cb === 'function') queueMicrotask(() => cb());
+    };
+    return srv;
+  };
+
+  await assert.rejects(
+    verifyBindHostInterface('172.30.241.1', {
+      interfacesFn: () => ({}),
+      createServerFn,
+      timeoutMs: 15,
+    }),
+    { code: 'ETIMEDOUT' }
+  );
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(closeCalls >= 2);
+  assert.equal(listening, false);
+});
+
+test('verifyBindHostInterface absorbs late socket errors without unhandled error events', async () => {
+  let srvRef = null;
+  const createServerFn = () => {
+    const srv = new EventEmitter();
+    srvRef = srv;
+    srv.address = () => ({ address: '172.30.241.1', family: 'IPv4', port: 43006 });
+    srv.listen = () => srv;
+    srv.close = (cb) => {
+      if (typeof cb === 'function') queueMicrotask(() => cb());
+    };
+    return srv;
+  };
+
+  await assert.rejects(
+    verifyBindHostInterface('172.30.241.1', {
+      interfacesFn: () => ({}),
+      createServerFn,
+      timeoutMs: 15,
+    }),
+    { code: 'ETIMEDOUT' }
+  );
+  assert.ok(srvRef.listenerCount('error') >= 1);
+  // Emit delayed error after promise settlement; must not throw unhandled 'error' event
+  srvRef.emit('error', Object.assign(new Error('late ECONNRESET'), { code: 'ECONNRESET' }));
+});
+
+test('verifyBindHostInterface does not resolve before socket closure completes', async () => {
+  let triggerClose = null;
+  let closed = false;
+  let resolved = false;
+  const createServerFn = () => {
+    const srv = new EventEmitter();
+    srv.address = () => ({ address: '172.30.241.1', family: 'IPv4', port: 43007 });
+    srv.listen = () => {
+      queueMicrotask(() => srv.emit('listening'));
+      return srv;
+    };
+    srv.close = (cb) => {
+      triggerClose = () => {
+        closed = true;
+        cb();
+      };
+    };
+    return srv;
+  };
+
+  const probe = verifyBindHostInterface('172.30.241.1', {
+    interfacesFn: () => ({}),
+    createServerFn,
+  }).then((res) => {
+    resolved = true;
+    return res;
+  });
+
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(resolved, false);
+  assert.equal(closed, false);
+  triggerClose();
+  const res = await probe;
+  assert.equal(resolved, true);
+  assert.equal(closed, true);
+  assert.equal(res.ok, true);
 });
 
 test('Persistent cleanup-failure state survives restarts/release swaps, rejects corrupt/write failure cleanly, and requires explicit clean recovery', async () => {

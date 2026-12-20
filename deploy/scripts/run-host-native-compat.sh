@@ -65,8 +65,18 @@ assert_root_owned_not_runner_writable() {
   gid="$(stat -c '%g' "$stat_path")" || die "Unable to stat gid for ${stat_path}"
   perm="$(stat -c '%a' "$stat_path")" || die "Unable to stat mode for ${stat_path}"
 
-  [ "$uid" = "0" ] || die "Untrusted ownership on ${stat_path}: expected uid 0, got ${uid}"
-  [ "$gid" = "0" ] || die "Untrusted group on ${stat_path}: expected gid 0, got ${gid}"
+  local runner_gid
+
+  runner_gid="$(id -g "$RUNNER_USER")" \
+    || die "Unable to resolve ${RUNNER_USER} group"
+
+  [ "$uid" = "0" ] \
+    || die "Untrusted ownership on ${stat_path}: expected uid 0, got ${uid}"
+
+  if [ "$gid" != "0" ] && [ "$gid" != "$runner_gid" ]; then
+    die "Untrusted group on ${stat_path}: expected root or ${RUNNER_USER}, got gid ${gid}"
+  fi
+
   if (( (8#${perm} & 022) != 0 )); then
     die "Unsafe write permissions (${perm}) on ${stat_path}; must not be group/world writable (or writable by ${RUNNER_USER})"
   fi
@@ -74,27 +84,24 @@ assert_root_owned_not_runner_writable() {
 
 check_production_service_inactive() {
   local load_state active_state sub_state
-  load_state="$(systemctl show -p LoadState --value "$RUNNER_SERVICE" 2>/dev/null || true)"
-  active_state="$(systemctl show -p ActiveState --value "$RUNNER_SERVICE" 2>/dev/null || true)"
-  sub_state="$(systemctl show -p SubState --value "$RUNNER_SERVICE" 2>/dev/null || true)"
 
-  if systemctl is-failed --quiet "$RUNNER_SERVICE" 2>/dev/null || [ "$active_state" = "failed" ]; then
-    die "Refusing diagnostic: ${RUNNER_SERVICE} is in an unresolved failed state (${active_state}/${sub_state}); resolve manually before running diagnostics"
-  fi
+  load_state="$(systemctl show -p LoadState --value "$RUNNER_SERVICE")" \
+    || die "Unable to determine production runner LoadState"
 
-  case "$active_state" in
-    active|activating|reloading|deactivating)
-      die "Refusing diagnostic: ${RUNNER_SERVICE} is ${active_state}/${sub_state}. Production runner startup is prohibited during diagnostic execution."
-      ;;
-    inactive|"")
-      if [ -n "$load_state" ] && [ "$load_state" != "not-found" ] && [ "$active_state" != "inactive" ]; then
-        die "Refusing diagnostic: unexpected ${RUNNER_SERVICE} state (load=${load_state}, active=${active_state})"
-      fi
-      ;;
-    *)
-      die "Refusing diagnostic: unsupported ${RUNNER_SERVICE} ActiveState=${active_state}"
-      ;;
-  esac
+  active_state="$(systemctl show -p ActiveState --value "$RUNNER_SERVICE")" \
+    || die "Unable to determine production runner ActiveState"
+
+  sub_state="$(systemctl show -p SubState --value "$RUNNER_SERVICE")" \
+    || die "Unable to determine production runner SubState"
+
+  [ "$load_state" = "loaded" ] \
+    || die "Unexpected production runner LoadState: ${load_state}"
+
+  [ "$active_state" = "inactive" ] \
+    || die "Production runner must be inactive: ${active_state}/${sub_state}"
+
+  [ "$sub_state" = "dead" ] \
+    || die "Unexpected production runner SubState: ${sub_state}"
 }
 
 check_no_conflicting_diagnostics() {
@@ -134,7 +141,8 @@ check_clean_preconditions() {
     die "Invalid JOBS_DIR (${JOBS_DIR}): must exist as a non-symlink directory"
   fi
   local leftover_ws
-  leftover_ws="$(find "$JOBS_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || true)"
+  leftover_ws="$(find "$JOBS_DIR" -mindepth 1 -maxdepth 1 -print -quit)" \
+    || die "Unable to inspect job workspace directory"
   if [ -n "$leftover_ws" ]; then
     die "Refusing diagnostic: non-empty job workspace directory at ${JOBS_DIR} (found: ${leftover_ws})"
   fi
@@ -146,14 +154,18 @@ check_clean_preconditions() {
   local service_jobs_cg="${CGROUP_ROOT}/system.slice/${RUNNER_SERVICE}/oj-jobs"
   if [ -d "$service_jobs_cg" ]; then
     local leftover_cg
-    leftover_cg="$(find "$service_jobs_cg" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || true)"
+    leftover_cg="$(find "$service_jobs_cg" -mindepth 1 -maxdepth 1 -type d -print -quit)" \
+      || die "Unable to inspect production job cgroups"
     if [ -n "$leftover_cg" ]; then
       die "Refusing diagnostic: residual job cgroup found under ${service_jobs_cg} (${leftover_cg})"
     fi
   fi
 
   local leftover_diag_cg
-  leftover_diag_cg="$(find "${CGROUP_ROOT}/system.slice" -maxdepth 1 -type d \( -name 'oj-compat-*.service' -o -name 'oj-priv-verify-*.service' \) -print -quit 2>/dev/null || true)"
+  leftover_diag_cg="$(find "${CGROUP_ROOT}/system.slice" -maxdepth 1 -type d \
+    \( -name 'oj-compat-*.service' -o -name 'oj-priv-verify-*.service' \) \
+    -print -quit)" \
+    || die "Unable to inspect residual diagnostic cgroups"
   if [ -n "$leftover_diag_cg" ]; then
     die "Refusing diagnostic: residual diagnostic service cgroup exists (${leftover_diag_cg})"
   fi
@@ -196,27 +208,37 @@ verify_post_execution_cleanup() {
   fi
 
   local post_ws
-  post_ws="$(find "$JOBS_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || true)"
-  if [ -n "$post_ws" ]; then
+  if ! post_ws="$(find "$JOBS_DIR" -mindepth 1 -maxdepth 1 -print -quit)"; then
+    warn "Unable to inspect job workspace directory after diagnostic execution"
+    fail=1
+  elif [ -n "$post_ws" ]; then
     warn "Residual workspace remains in ${JOBS_DIR} after diagnostic execution: ${post_ws}"
     fail=1
   fi
 
   local unit_cg="${CGROUP_ROOT}${SERVICE_SUBTREE}"
+
   if [ -d "$unit_cg" ]; then
     local rem_job_cgs
-    rem_job_cgs="$(find "$unit_cg" -mindepth 1 -maxdepth 3 -print -quit 2>/dev/null || true)"
-    if [ -n "$rem_job_cgs" ]; then
+
+    if ! rem_job_cgs="$(find "$unit_cg" -mindepth 1 -maxdepth 3 -type d -print -quit)"; then
+      warn "Unable to inspect diagnostic cgroup hierarchy at ${unit_cg}"
+      fail=1
+    elif [ -n "$rem_job_cgs" ]; then
       warn "Residual diagnostic cgroup hierarchy remains at ${unit_cg}: ${rem_job_cgs}"
       fail=1
     fi
   fi
 
   local service_jobs_cg="${CGROUP_ROOT}/system.slice/${RUNNER_SERVICE}/oj-jobs"
+
   if [ -d "$service_jobs_cg" ]; then
     local rem_service_cg
-    rem_service_cg="$(find "$service_jobs_cg" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || true)"
-    if [ -n "$rem_service_cg" ]; then
+
+    if ! rem_service_cg="$(find "$service_jobs_cg" -mindepth 1 -maxdepth 1 -type d -print -quit)"; then
+      warn "Unable to inspect production job cgroups after diagnostic execution"
+      fail=1
+    elif [ -n "$rem_service_cg" ]; then
       warn "Residual job cgroup found under ${service_jobs_cg}: ${rem_service_cg}"
       fail=1
     fi
