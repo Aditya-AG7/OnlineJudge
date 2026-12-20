@@ -2,6 +2,7 @@ const crypto = require('node:crypto');
 const express = require('express');
 const { requireRunnerAuth } = require('./auth');
 const { createConcurrencyLimiter } = require('./concurrency');
+const { resolveResourceProfile } = require('./resourceLimits');
 const { RESULT_STATUS, executeJob } = require('./executionEngine');
 const { persistCleanupFailureState } = require('./cleanupState');
 const {
@@ -61,7 +62,14 @@ function parseClientRequestId(req) {
 
 function createApp(options = {}) {
   const executeJobFn = options.executeJob || executeJob;
-  const limiter = options.limiter || createConcurrencyLimiter(options.maxConcurrentJobs);
+  const getEffectiveResourceProfile =
+    typeof options.getResourceProfile === 'function'
+      ? () => resolveResourceProfile(options.getResourceProfile())
+      : () => resolveResourceProfile(options.resourceProfile);
+  const initialProfile = getEffectiveResourceProfile();
+  const limiter =
+    options.limiter ||
+    createConcurrencyLimiter(options.maxConcurrentJobs, { resourceProfile: initialProfile });
   const getSecret = options.getSecret || (() => process.env.RUNNER_API_SECRET);
   const runnerInstanceId = options.runnerInstanceId || crypto.randomUUID();
   const getStartupCleanupVerified =
@@ -213,6 +221,7 @@ function createApp(options = {}) {
       cleanup_failed: effectiveCleanupFailed,
       accepting_jobs: acceptingJobs,
       recent_request_status: recentRequestStatus,
+      resource_profile: getEffectiveResourceProfile(),
     });
   });
 
@@ -223,9 +232,10 @@ function createApp(options = {}) {
       return undefined;
     }
 
+    const activeProfile = getEffectiveResourceProfile();
     let validated;
     try {
-      validated = validateRunRequest(req.body);
+      validated = validateRunRequest(req.body, { resourceProfile: activeProfile });
     } catch (err) {
       recordRequestState(clientRequestId, 'rejected');
       if (err instanceof RequestValidationError) {
@@ -270,19 +280,21 @@ function createApp(options = {}) {
         sourceCode: validated.source_code,
         testCases: [{ id: 'run', stdin: validated.stdin }],
         executionLimitsOverride: validated.limitsOverride,
+        resourceProfile: activeProfile,
         abortSignal: abortController.signal,
         onCleanupStateChange,
       }, abortController);
 
       const failedCleanup = Boolean(jobResult?.cleanupFailed);
-      if (failedCleanup) {
+      const failedResourceInfra = Boolean(jobResult?.resourceLimitFailed);
+      if (failedCleanup || failedResourceInfra) {
         await latchAndPersistCleanupFailure(
-          jobResult?.error?.message || 'Sandbox cgroup or workspace cleanup failed during /run',
+          jobResult?.error?.message || 'Sandbox cgroup or resource-limit verification failed during /run',
           'execution',
           internalJobId
         );
       }
-      releaseSlot(failedCleanup);
+      releaseSlot(failedCleanup || failedResourceInfra);
 
       if (res.writableEnded) {
         return undefined;
@@ -300,7 +312,7 @@ function createApp(options = {}) {
         return undefined;
       }
 
-      if (failedCleanup || jobResult.status === RESULT_STATUS.INTERNAL_ERROR) {
+      if (failedCleanup || failedResourceInfra || jobResult.status === RESULT_STATUS.INTERNAL_ERROR) {
         return res.status(500).json({
           error: 'Internal runner error',
           status: RESULT_STATUS.INTERNAL_ERROR,
@@ -332,9 +344,10 @@ function createApp(options = {}) {
       return undefined;
     }
 
+    const activeProfile = getEffectiveResourceProfile();
     let validated;
     try {
-      validated = validateEvaluateRequest(req.body);
+      validated = validateEvaluateRequest(req.body, { resourceProfile: activeProfile });
     } catch (err) {
       recordRequestState(clientRequestId, 'rejected');
       if (err instanceof RequestValidationError) {
@@ -385,19 +398,21 @@ function createApp(options = {}) {
         })),
         discardOutputsAfterComparison: true,
         executionLimitsOverride: validated.limitsOverride,
+        resourceProfile: activeProfile,
         abortSignal: abortController.signal,
         onCleanupStateChange,
       }, abortController);
 
       const failedCleanup = Boolean(jobResult?.cleanupFailed);
-      if (failedCleanup) {
+      const failedResourceInfra = Boolean(jobResult?.resourceLimitFailed);
+      if (failedCleanup || failedResourceInfra) {
         await latchAndPersistCleanupFailure(
-          jobResult?.error?.message || 'Sandbox cgroup or workspace cleanup failed during /evaluate',
+          jobResult?.error?.message || 'Sandbox cgroup or resource-limit verification failed during /evaluate',
           'execution',
           internalJobId
         );
       }
-      releaseSlot(failedCleanup);
+      releaseSlot(failedCleanup || failedResourceInfra);
 
       if (res.writableEnded) {
         return undefined;
@@ -415,7 +430,7 @@ function createApp(options = {}) {
         return undefined;
       }
 
-      if (failedCleanup) {
+      if (failedCleanup || failedResourceInfra) {
         return res.status(500).json({
           error: 'Internal runner error',
           verdict: RESULT_STATUS.INTERNAL_ERROR,

@@ -47,8 +47,8 @@ function assertLanguage(language) {
   }
 }
 
-function parseAndClampLimits(language, rawLimits) {
-  const ceiling = getExecutionLimits(language);
+function parseAndClampLimits(language, rawLimits, options = {}) {
+  const ceiling = getExecutionLimits(language, {}, options);
   const overrides = {};
 
   if (rawLimits === undefined) {
@@ -84,7 +84,7 @@ function parseAndClampLimits(language, rawLimits) {
   return overrides;
 }
 
-function validateRunRequest(body) {
+function validateRunRequest(body, options = {}) {
   if (!isPlainObject(body)) {
     throw new RequestValidationError(400, 'Request body must be a JSON object');
   }
@@ -106,7 +106,7 @@ function validateRunRequest(body) {
     stdin = body.stdin;
   }
 
-  const limitsOverride = parseAndClampLimits(body.language, body.limits);
+  const limitsOverride = parseAndClampLimits(body.language, body.limits, options);
 
   return {
     language: body.language,
@@ -116,7 +116,7 @@ function validateRunRequest(body) {
   };
 }
 
-function validateEvaluateRequest(body) {
+function validateEvaluateRequest(body, options = {}) {
   if (!isPlainObject(body)) {
     throw new RequestValidationError(400, 'Request body must be a JSON object');
   }
@@ -223,7 +223,7 @@ function validateEvaluateRequest(body) {
     });
   }
 
-  const limitsOverride = parseAndClampLimits(body.language, body.limits);
+  const limitsOverride = parseAndClampLimits(body.language, body.limits, options);
 
   return {
     clientJobId,

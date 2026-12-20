@@ -2,7 +2,11 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { getLanguageConfig } = require('./languages');
-const { getExecutionLimits, getCompileLimits } = require('./resourceLimits');
+const {
+  getExecutionLimits,
+  getCompileLimits,
+  resolveResourceProfile,
+} = require('./resourceLimits');
 const { normalizeOutput, truncateUtf8Bytes } = require('./output');
 const {
   createJobWorkspace,
@@ -37,14 +41,36 @@ function computeRunnerJobDeadlineMs({
   testCaseCount = 1,
   compileLimitsOverride = {},
   executionLimitsOverride = {},
+  resourceProfile,
 }) {
-  const langConfig = getLanguageConfig(language);
+  const langConfig = getLanguageConfig(language, { resourceProfile });
   const compileMs = langConfig.requiresCompile
-    ? getCompileLimits(compileLimitsOverride).deadlineMs
+    ? getCompileLimits(compileLimitsOverride, { resourceProfile }).deadlineMs
     : 0;
-  const execMs = getExecutionLimits(language, executionLimitsOverride).deadlineMs;
+  const execMs = getExecutionLimits(language, executionLimitsOverride, { resourceProfile }).deadlineMs;
   const count = Math.max(1, Number.isInteger(testCaseCount) ? testCaseCount : 1);
   return compileMs + count * execMs + JOB_BASE_OVERHEAD_MS + count * JOB_PER_TEST_OVERHEAD_MS;
+}
+
+const RESOURCE_INFRASTRUCTURE_FAILURE_CODES = new Set([
+  'CGROUP_LIMIT_VERIFY_FAILED',
+  'CGROUP_LIMIT_INIT_FAILED',
+  'CGROUP_LIMIT_FILE_MISSING',
+  'CGROUP_LIMIT_UNREADABLE',
+  'CGROUP_LIMIT_MALFORMED',
+  'CGROUP_LIMIT_WRITE_FAILED',
+  'CGROUP_SERVICE_LIMITS_MISMATCH',
+  'CGROUP_PROFILE_CONFLICT',
+  'CGROUP_AZURE_SMALL_REQUIRES_EC2',
+  'CGROUP_PARENT_TELEMETRY_MISSING',
+  'CGROUP_PARENT_TELEMETRY_UNREADABLE',
+  'CGROUP_PARENT_TELEMETRY_MALFORMED',
+  'AGGREGATE_CGROUP_OOM',
+  'DAEMON_CGROUP_OOM',
+]);
+
+function isResourceInfrastructureFailureCode(code) {
+  return typeof code === 'string' && RESOURCE_INFRASTRUCTURE_FAILURE_CODES.has(code);
 }
 
 function isCleanupFailureError(err) {
@@ -104,6 +130,24 @@ function hasUnresolvedTelemetryFailure(runResult) {
 }
 
 function classifyCompileResult(runResult, missingArtifact = null) {
+  if (runResult.cgroupTelemetry?.daemonOomKilled === true) {
+    return {
+      status: RESULT_STATUS.INTERNAL_ERROR,
+      error: {
+        code: 'DAEMON_CGROUP_OOM',
+        message: 'Runner daemon or service cgroup experienced an OOM event during compilation',
+      },
+    };
+  }
+  if (runResult.cgroupTelemetry?.aggregateOomKilled === true) {
+    return {
+      status: RESULT_STATUS.INTERNAL_ERROR,
+      error: {
+        code: 'AGGREGATE_CGROUP_OOM',
+        message: 'Aggregate jobs cgroup experienced an OOM event during compilation',
+      },
+    };
+  }
   if (isNsjailInternalFailure(runResult)) {
     return {
       status: RESULT_STATUS.INTERNAL_ERROR,
@@ -151,6 +195,24 @@ function classifyCompileResult(runResult, missingArtifact = null) {
 }
 
 function classifyExecutionResult(runResult) {
+  if (runResult.cgroupTelemetry?.daemonOomKilled === true) {
+    return {
+      status: RESULT_STATUS.INTERNAL_ERROR,
+      error: {
+        code: 'DAEMON_CGROUP_OOM',
+        message: 'Runner daemon or service cgroup experienced an OOM event during execution',
+      },
+    };
+  }
+  if (runResult.cgroupTelemetry?.aggregateOomKilled === true) {
+    return {
+      status: RESULT_STATUS.INTERNAL_ERROR,
+      error: {
+        code: 'AGGREGATE_CGROUP_OOM',
+        message: 'Aggregate jobs cgroup experienced an OOM event during execution',
+      },
+    };
+  }
   if (isNsjailInternalFailure(runResult)) {
     return {
       status: RESULT_STATUS.INTERNAL_ERROR,
@@ -232,6 +294,7 @@ async function executeJob(
     onCleanupStateChange = null,
     compileLimitsOverride = {},
     executionLimitsOverride = {},
+    resourceProfile,
     workspaceOptions = {},
     cgroupOptions = {},
     seccompPolicyDir,
@@ -242,13 +305,20 @@ async function executeJob(
   deps = {}
 ) {
   validateJobId(jobId);
-  const langConfig = getLanguageConfig(language);
+  const effectiveProfile = resolveResourceProfile(resourceProfile);
+  const langConfig = getLanguageConfig(language, { resourceProfile: effectiveProfile });
   if (typeof sourceCode !== 'string') {
     throw new Error('sourceCode must be a string');
   }
   if (!Array.isArray(testCases)) {
     throw new Error('testCases must be an array');
   }
+
+  // Validate overrides eagerly against the active resource profile before workspace creation
+  if (langConfig.requiresCompile) {
+    getCompileLimits(compileLimitsOverride, { resourceProfile: effectiveProfile });
+  }
+  getExecutionLimits(language, executionLimitsOverride, { resourceProfile: effectiveProfile });
 
   const createWorkspace = deps.createJobWorkspace || createJobWorkspace;
   const cleanupWorkspace = deps.cleanupJobWorkspace || cleanupJobWorkspace;
@@ -261,6 +331,7 @@ async function executeJob(
     testCaseCount: testCases.length,
     compileLimitsOverride,
     executionLimitsOverride,
+    resourceProfile: effectiveProfile,
   });
   const requestedDeadlineMs =
     Number.isInteger(jobDeadlineMs) && jobDeadlineMs > 0
@@ -291,6 +362,7 @@ async function executeJob(
 
   let workspaceCreated = false;
   let cleanupFailed = false;
+  let resourceLimitFailed = false;
   let compileResult = null;
   const executions = [];
   let resultToReturn = null;
@@ -331,6 +403,7 @@ async function executeJob(
           maxOutputBytes,
           abortSignal: jobAbortController.signal,
           limitsOverride: compileLimitsOverride,
+          resourceProfile: effectiveProfile,
           cgroupOptions,
           seccompPolicyDir,
           rootfsDir,
@@ -338,7 +411,11 @@ async function executeJob(
           quiet,
         });
 
-        if (jobTimedOut) {
+        const hasCompileParentOom =
+          rawCompile.cgroupTelemetry?.daemonOomKilled === true ||
+          rawCompile.cgroupTelemetry?.aggregateOomKilled === true;
+
+        if (!hasCompileParentOom && jobTimedOut) {
           resultToReturn = {
             jobId,
             language,
@@ -348,7 +425,7 @@ async function executeJob(
             cleanupFailed: false,
             error: { code: 'JOB_DEADLINE_EXCEEDED', message: 'Evaluation exceeded maximum runner job deadline' },
           };
-        } else if (externalAborted || jobAbortController.signal.aborted) {
+        } else if (!hasCompileParentOom && (externalAborted || jobAbortController.signal.aborted)) {
           resultToReturn = {
             jobId,
             language,
@@ -381,6 +458,9 @@ async function executeJob(
           );
 
           if (compileResult.status !== RESULT_STATUS.SUCCESS) {
+            if (isResourceInfrastructureFailureCode(compileResult.error?.code)) {
+              resourceLimitFailed = true;
+            }
             resultToReturn = {
               jobId,
               language,
@@ -438,6 +518,7 @@ async function executeJob(
             maxOutputBytes,
             abortSignal: jobAbortController.signal,
             limitsOverride: executionLimitsOverride,
+            resourceProfile: effectiveProfile,
             cgroupOptions,
             seccompPolicyDir,
             rootfsDir,
@@ -445,7 +526,11 @@ async function executeJob(
             quiet,
           });
 
-          if (jobTimedOut) {
+          const hasExecParentOom =
+            rawExec.cgroupTelemetry?.daemonOomKilled === true ||
+            rawExec.cgroupTelemetry?.aggregateOomKilled === true;
+
+          if (!hasExecParentOom && jobTimedOut) {
             resultToReturn = {
               jobId,
               language,
@@ -457,7 +542,7 @@ async function executeJob(
             };
             break;
           }
-          if (externalAborted || jobAbortController.signal.aborted) {
+          if (!hasExecParentOom && (externalAborted || jobAbortController.signal.aborted)) {
             resultToReturn = {
               jobId,
               language,
@@ -485,6 +570,19 @@ async function executeJob(
             outcome.stderr = tc.is_sample
               ? truncateUtf8Bytes(outcome.stderr || '', MAX_DIAGNOSTIC_FIELD_BYTES)
               : '';
+          }
+
+          if (
+            outcome.status === RESULT_STATUS.INTERNAL_ERROR &&
+            isResourceInfrastructureFailureCode(outcome.error?.code)
+          ) {
+            resourceLimitFailed = true;
+            executions.push({
+              index: i,
+              id: tcId,
+              ...outcome,
+            });
+            break;
           }
 
           executions.push({
@@ -522,6 +620,9 @@ async function executeJob(
   } catch (err) {
     if (isCleanupFailureError(err)) {
       cleanupFailed = true;
+    }
+    if (isResourceInfrastructureFailureCode(err?.code)) {
+      resourceLimitFailed = true;
     }
     resultToReturn = jobTimedOut
       ? {
@@ -561,6 +662,7 @@ async function executeJob(
       ? async () => {
           const status = await verifyJobCgroupsRemoved(jobId, {
             ...cgroupOptions,
+            resourceProfile: effectiveProfile,
             phaseCgroupIds: registeredPhaseIds,
           });
           return Boolean(status.removed);
@@ -569,12 +671,14 @@ async function executeJob(
         ? () =>
             deps.verifyJobCgroupsClean(jobId, {
               ...cgroupOptions,
+              resourceProfile: effectiveProfile,
               phaseCgroupIds: registeredPhaseIds,
             })
         : hasMockCg
           ? async () => {
               const status = await verifyJobCgroupsRemoved(jobId, {
                 ...cgroupOptions,
+                resourceProfile: effectiveProfile,
                 phaseCgroupIds: registeredPhaseIds,
               });
               return Boolean(status.removed);
@@ -608,11 +712,15 @@ async function executeJob(
         }
       } catch (cleanupErr) {
         cleanupFailed = true;
-        if (resultToReturn && !resultToReturn.error) {
-          resultToReturn.error = {
-            code: cleanupErr?.code || 'CLEANUP_VERIFICATION_FAILED',
-            message: cleanupErr?.message || 'Cleanup verification failed',
-          };
+        const cleanupErrorInfo = {
+          code: cleanupErr?.code || 'CLEANUP_VERIFICATION_FAILED',
+          message: cleanupErr?.message || 'Cleanup verification failed',
+        };
+        if (resultToReturn) {
+          resultToReturn.cleanupError = cleanupErrorInfo;
+          if (!resultToReturn.error) {
+            resultToReturn.error = cleanupErrorInfo;
+          }
         }
       } finally {
         onCleanupStateChange?.(false);
@@ -622,6 +730,10 @@ async function executeJob(
 
   if (cleanupFailed && resultToReturn) {
     resultToReturn.cleanupFailed = true;
+    resultToReturn.status = RESULT_STATUS.INTERNAL_ERROR;
+  }
+  if (resourceLimitFailed && resultToReturn) {
+    resultToReturn.resourceLimitFailed = true;
     resultToReturn.status = RESULT_STATUS.INTERNAL_ERROR;
   }
 
@@ -637,6 +749,7 @@ module.exports = {
   computeRunnerJobDeadlineMs,
   buildPhaseCgroupId,
   isNsjailInternalFailure,
+  isResourceInfrastructureFailureCode,
   classifyCompileResult,
   classifyExecutionResult,
   formatRunOutcome,

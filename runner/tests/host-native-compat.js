@@ -6,7 +6,7 @@ const SRC_DIR = process.env.RUNNER_SRC_DIR
   : path.resolve(__dirname, '../src');
 
 const { RESULT_STATUS, executeJob } = require(path.join(SRC_DIR, 'executionEngine'));
-const { verifyJobCgroupsRemoved } = require(path.join(SRC_DIR, 'cgroups'));
+const { prepareJobsCgroupParent, verifyJobCgroupsRemoved } = require(path.join(SRC_DIR, 'cgroups'));
 const { DEFAULT_JOBS_DIR } = require(path.join(SRC_DIR, 'workspace'));
 
 const HOST_NATIVE_COMPAT_CASES = Object.freeze([
@@ -202,6 +202,7 @@ async function assertPathAbsent(targetPath, label, accessFn = fs.access) {
 async function runHostNativeCompatSuite({
   cases = HOST_NATIVE_COMPAT_CASES,
   executeJobFn = executeJob,
+  prepareJobsCgroupParentFn = prepareJobsCgroupParent,
   verifyJobCgroupsRemovedFn = verifyJobCgroupsRemoved,
   jobsRoot = DEFAULT_JOBS_DIR,
   cgroupOptions = {},
@@ -210,6 +211,12 @@ async function runHostNativeCompatSuite({
   runId = `${process.pid}-${Date.now()}`,
 } = {}) {
   const resolvedJobsRoot = path.resolve(workspaceOptions.jobsRoot || jobsRoot);
+  if (executeJobFn === executeJob && process.platform === 'linux') {
+    await prepareJobsCgroupParentFn({
+      ...cgroupOptions,
+      initializeAggregate: true,
+    });
+  }
   const results = [];
 
   for (const spec of cases) {

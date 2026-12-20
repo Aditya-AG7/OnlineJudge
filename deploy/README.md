@@ -3,11 +3,10 @@
 This guide prepares the **Online Judge** stack (`caddy` container + `backend` container + host-native `onlinejudge-runner.service`) for deployment on the provisioned Azure VM (`online-judge-server`, Ubuntu 24.04 LTS x86_64, ~836 MiB usable RAM, 2 GiB swap, host swappiness 10) alongside Vercel Hobby (frontend), MongoDB Atlas, and Google Gemini API.
 
 > [!WARNING]
-> **Baseline Resource Notice — Private Benchmarking & Security Gate Required Before Public Deployment**
-> - The baseline `docker-compose.prod.yml` intentionally removes unverified service-level `mem_limit` and `cpus` caps (a 320 MiB runner limit would break Java's 512 MiB sandbox cgroup allowance) and preserves provisional V8 heap flags (`NODE_OPTIONS=--max-old-space-size=112` on `backend`, `--max-old-space-size=80` on `runner`).
-> - Leaving outer service caps unset does **not** weaken per-sandbox nsjail/cgroup v2 limits (`resourceLimits.js`: 128–512 MiB memory, `swap=0`, CPU, PIDs, deadlines, output caps), single-job concurrency (`RUNNER_MAX_CONCURRENT_JOBS=1`), queue limits (`3`, `15000ms`), or evaluation budget (`180000ms`).
-> - **Do not assume 2 GiB of host swap guarantees successful Java compilation/execution.** On an 836 MiB host, aggregate memory across `caddy`, `backend`, `onlinejudge-runner.service`, and nested toolchains must be measured before public traffic is enabled.
-> - **Public deployment is blocked** until all mandatory Phase 11.1 security, benchmarking, and host-native verification blockers (listed in Section 8) are resolved.
+> **Azure Small-VM Resource Profile Notice — Live Verification & Security Gate Required Before Public Deployment**
+> - Phase 11.1.4D.14.10 enforces coordinated `azure-small` limits across `backend` (`224m` RAM/swap, `0.75` CPUs, `pids_limit: 64`), `onlinejudge-runner.service` (`MemoryHigh=384M`, `MemoryMax=448M`, `MemorySwapMax=0`, `CPUQuota=125%`, `TasksMax=128`), aggregate `oj-jobs` (`320 MiB`, `swap=0`, `pids=64`), and per-sandbox nsjail cgroups (`128–288 MiB`, `RUNNER_MAX_CONCURRENT_JOBS=1`).
+> - **164 MiB is nominal host headroom, not reserved RAM.** The 320 MiB aggregate job limit is contained within the 448 MiB runner service limit, CPU quotas do not reserve CPU time for the OS, and the current benchmark baseline excludes Caddy.
+> - **Resource budgeting is not equivalent to sandbox security approval.** Public deployment remains blocked until all mandatory Phase 11.1 security, benchmarking, and host-native verification blockers (listed in Section 8) are resolved.
 
 ---
 
@@ -107,7 +106,7 @@ sudo systemd-run --wait --pipe --collect \
 sudo docker compose --env-file /opt/onlinejudge/env/compose.prod.env \
   -f /opt/onlinejudge/docker-compose.prod.yml \
   -f /opt/onlinejudge/deploy/docker-compose.verify.yml \
-  up -d backend
+  up -d --no-deps backend
 ```
 
 From the developer workstation, create an SSH tunnel without opening Azure NSG ports `80`, `443`, `5000`, or `8080`:
@@ -629,6 +628,7 @@ sudo ufw status numbered
       assert.equal(st.active_jobs, 0);
       assert.equal(st.cleanup_pending, false);
       assert.equal(st.jobs_started, 0);
+      assert.equal(st.resource_profile, "azure-small");
       assert.equal(typeof st.runner_instance_id, "string");
       console.log("PASS: backend -> runner /health (200), unauth/bad-auth (401), valid auth (200) & lifecycle fields");
     })().catch((e) => { console.error(e); process.exit(1); });
@@ -640,11 +640,12 @@ sudo ufw status numbered
   ```
 
 ### Atomic Installation & Coordinated Rollback
-- Stop `backend` and `onlinejudge-runner.service` first (`install-runner.sh` refuses activation if either is active):
+- Stop `backend` and `onlinejudge-runner.service` first (`install-runner.sh` refuses activation if either is active). Always pass `--image`, `--backend-image`, and `--source-revision` (note: the prior deployed release recorded `EXPECTED_BACKEND_IMAGE=unspecified` because `--backend-image` was omitted at that time; do not manually edit existing immutable release metadata):
   ```bash
   sudo bash /opt/onlinejudge/deploy/scripts/install-runner.sh \
     --image "$RUNNER_IMAGE" \
     --backend-image "$BACKEND_IMAGE" \
+    --source-revision "$SOURCE_REVISION" \
     --unit-src /opt/onlinejudge/deploy/systemd/onlinejudge-runner.service
   ```
 - Coordinated rollback (restores prior runner release, unit/config/backend image/Compose — without altering `/opt/onlinejudge/env/*.prod.env` secrets or restoring the broken Docker cgroup remount architecture):
@@ -654,6 +655,37 @@ sudo ufw status numbered
   sudo bash /opt/onlinejudge/deploy/scripts/install-runner.sh --rollback --unit-src /opt/onlinejudge/deploy/systemd/onlinejudge-runner.service
   # Verify /opt/onlinejudge/env/{runner,backend,compose}.prod.env and docker-compose.prod.yml match the target revision before starting services
   ```
+
+### Azure Small-VM Resource Profile (`RUNNER_RESOURCE_PROFILE=azure-small`)
+| Layer | `standard` (default) | `azure-small` (Azure 836 MiB VM) |
+|---|---|---|
+| **Backend (`services.backend`)** | No outer Compose cap | `mem_limit: 224m`, `memswap_limit: 224m`, `cpus: 0.75`, `pids_limit: 64`, `NODE_OPTIONS=--max-old-space-size=112` |
+| **Runner (`onlinejudge-runner.service`)** | Uncapped systemd service | `MemoryHigh=384M` (`402653184`), `MemoryMax=448M` (`469762048`), `MemorySwapMax=0`, `CPUQuota=125%`, `CPUQuotaPeriodSec=100ms`, `TasksMax=128`, `OOMPolicy=continue` |
+| **Aggregate `oj-jobs` Cgroup** | No `azure-small` cap | `memory.max=335544320` (320 MiB), `memory.swap.max=0`, `pids.max=64` |
+| **Concurrency (`RUNNER_MAX_CONCURRENT_JOBS`)** | Default `2` | Strictly `1` (startup fails on missing/malformed/`!= 1`) |
+| **C / C++ Execution** | `134217728` (128 MiB), `pidsMax=1` | `134217728` (128 MiB), `pidsMax=1` |
+| **Python Execution** | `268435456` (256 MiB), `pidsMax=5` | `268435456` (256 MiB), `pidsMax=5` |
+| **JavaScript Execution** | `268435456` (256 MiB), `pidsMax=30` | `268435456` (256 MiB), `pidsMax=30` |
+| **Java Execution** | `536870912` (512 MiB), `pidsMax=30` | `301989888` (288 MiB), `pidsMax=30`; JVM `-Xmx192m -Xms32m -XX:ActiveProcessorCount=1` |
+| **Compilation (C/C++/Java)** | `536870912` (512 MiB), `pidsMax=32` | `301989888` (288 MiB), `pidsMax=32`; `javac` `-J-Xmx192m -J-Xms32m -J-XX:ActiveProcessorCount=1` |
+
+- **Template scope**: The checked-in [docker-compose.prod.yml](../docker-compose.prod.yml) and [onlinejudge-runner.service](systemd/onlinejudge-runner.service) templates are specifically sized and configured for `azure-small`. Selecting `RUNNER_RESOURCE_PROFILE=standard` in an environment file does **not** convert these templates into a standard-sized deployment (and startup fails closed if `standard` is combined with smaller systemd limits).
+- **Effective memory limit**: Each run/submission uses `min(problem.memory_limit_kb * 1024, selected profile/language ceiling)` (stored MongoDB problem records remain unchanged).
+- **Startup ordering & rejections**: Startup validates the delegated `ec2` service hierarchy, service-parent limits, and `oj-daemon` evacuation; cleans residual job cgroups and workspaces first; confirms `oj-jobs` is empty and process-free; **then** initializes and reads back `azure-small` aggregate limits (`320 MiB` / `swap=0` / `pids=64`); and verifies clean `memory.events.local` telemetry across service, `oj-jobs`, and `oj-daemon` before marking startup verified. Startup rejects unknown/empty/`null` `RUNNER_RESOURCE_PROFILE`, `CGROUP_PROFILE=local` under `azure-small`, invalid or `!= 1` `RUNNER_MAX_CONCURRENT_JOBS`, `EnvironmentFile` `standard` overrides under smaller systemd `memory.max`, or missing/mismatched limits.
+- **Strict parent telemetry & OOM separation**: Sandbox-local `memory.events` (`oom`/`oom_kill`) returns `MemoryLimitExceeded` without degrading the runner. Under `azure-small`, `memory.events.local` is mandatory in the service, `oj-jobs`, and `oj-daemon` cgroups both before and after every compile/execute phase: missing, unreadable, malformed, or nonzero parent-local OOM counters (`oom > 0` even with `oom_kill=0`) fail closed as `InternalError` (`CGROUP_PARENT_TELEMETRY_*`, `AGGREGATE_CGROUP_OOM`, or `DAEMON_CGROUP_OOM`), halt remaining phases, return HTTP `500`, latch admission unavailable (`503` thereafter), and never persist as contestant verdicts.
+- **Operator limit & profile readback commands**:
+  ```bash
+  # Systemd service & aggregate oj-jobs cgroup limits
+  systemctl show onlinejudge-runner.service -p MemoryHigh -p MemoryMax -p MemorySwapMax -p CPUQuotaPerSecUSec -p TasksMax -p OOMPolicy
+  CG_SVC="/sys/fs/cgroup/system.slice/onlinejudge-runner.service"
+  grep -H . "$CG_SVC"/{memory.max,memory.high,memory.swap.max,pids.max,cpu.max}
+  grep -H . "$CG_SVC/oj-jobs"/{memory.max,memory.swap.max,pids.max}
+
+  # Backend container limits & effective runner status resource_profile
+  sudo docker inspect "$(sudo docker compose --env-file /opt/onlinejudge/env/compose.prod.env -f /opt/onlinejudge/docker-compose.prod.yml ps -q backend)" \
+    --format 'mem={{.HostConfig.Memory}} swap={{.HostConfig.MemorySwap}} nanoCpus={{.HostConfig.NanoCpus}} pids={{.HostConfig.PidsLimit}}'
+  ```
+- **Caveats**: `164 MiB` (`836 - (224 + 448)`) is nominal headroom rather than reserved kernel RAM; the `320 MiB` `oj-jobs` cap is nested inside the `448 MiB` runner cap; CPU quotas (`0.75` + `125%`) do not reserve OS CPU time; baseline benchmarks exclude Caddy; and resource budgeting does not substitute for sandbox security approval.
 
 ### Persistent Cleanup-Failure State & 8-Step Operator Recovery
 Unresolved cleanup failures during startup, execution, or graceful shutdown are persisted atomically to `/opt/onlinejudge/state/cleanup-failure.json` (`0600 oj-runner:oj-runner`, containing no source code, hidden tests, or credentials). Ordinary `systemctl restart` or release swaps **do not** clear this file and keep admission blocked (`cleanup_failed: true`). (Abrupt `SIGKILL` or power loss can bypass shutdown persistence; startup verification still inspects live leftover cgroups and workspaces.)

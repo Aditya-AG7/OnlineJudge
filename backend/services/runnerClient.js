@@ -325,7 +325,10 @@ function validateStatusResponseSchema(data) {
     (data.startup_cleanup_verified !== undefined && typeof data.startup_cleanup_verified !== 'boolean') ||
     (data.jobs_started !== undefined && (!Number.isInteger(data.jobs_started) || data.jobs_started < 0)) ||
     (data.runner_instance_id !== undefined && data.runner_instance_id !== null && typeof data.runner_instance_id !== 'string') ||
-    (data.recent_request_status !== undefined && typeof data.recent_request_status !== 'string')
+    (data.recent_request_status !== undefined && typeof data.recent_request_status !== 'string') ||
+    (data.resource_profile !== undefined &&
+      data.resource_profile !== 'standard' &&
+      data.resource_profile !== 'azure-small')
   ) {
     return null;
   }
@@ -340,6 +343,7 @@ function validateStatusResponseSchema(data) {
     cleanup_failed: Boolean(data.cleanup_failed),
     accepting_jobs: data.accepting_jobs,
     recent_request_status: data.recent_request_status || 'unknown',
+    resource_profile: data.resource_profile || null,
   };
 }
 

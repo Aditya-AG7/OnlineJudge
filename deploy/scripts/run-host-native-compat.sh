@@ -289,14 +289,23 @@ systemd-run --wait --pipe --collect \
   -p Group="$RUNNER_USER" \
   -p Delegate="cpu memory pids" \
   -p CPUAccounting=yes \
+  -p CPUQuota=125% \
+  -p CPUQuotaPeriodSec=100ms \
   -p MemoryAccounting=yes \
+  -p MemoryHigh=384M \
+  -p MemoryMax=448M \
+  -p MemorySwapMax=0 \
   -p TasksAccounting=yes \
+  -p TasksMax=128 \
+  -p OOMPolicy=continue \
   -p RuntimeMaxSec=240s \
   -p TimeoutStopSec=30s \
   -p KillMode=mixed \
   -p WorkingDirectory="${BASE_DIR}/current/runner" \
   -p Environment="NODE_ENV=production" \
   -p Environment="CGROUP_PROFILE=ec2" \
+  -p Environment="RUNNER_RESOURCE_PROFILE=azure-small" \
+  -p Environment="RUNNER_MAX_CONCURRENT_JOBS=1" \
   -p Environment="EC2_CGROUP_SERVICE_PATH=${SERVICE_SUBTREE}" \
   -p Environment="ONLINEJUDGE_BASE_DIR=${BASE_DIR}/current" \
   -p Environment="NSJAIL_BIN=${BASE_DIR}/current/bin/nsjail" \

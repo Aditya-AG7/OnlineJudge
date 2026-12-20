@@ -2,6 +2,11 @@ const fs = require('node:fs/promises');
 const { constants: fsConstants } = require('node:fs');
 const path = require('node:path');
 const { validateJobId } = require('./workspace');
+const {
+  RESOURCE_PROFILES,
+  getProfileDefinition,
+  resolveResourceProfile,
+} = require('./resourceLimits');
 
 const REQUIRED_CONTROLLERS = Object.freeze(['cpu', 'memory', 'pids']);
 
@@ -446,8 +451,207 @@ async function resolveBaseCgroupDir(profile, options = {}) {
   return resolvedBaseDir;
 }
 
+async function writeCgroupLimit(filePath, valueStr, writeFn = null) {
+  let fh;
+  try {
+    if (typeof writeFn === 'function') {
+      await writeFn(filePath, valueStr);
+      return;
+    }
+    fh = await fs.open(filePath, fsConstants.O_WRONLY);
+    // Truncate regular mock files before writing while tolerating cgroupfs pseudo-files that ignore ftruncate
+    await fh.truncate(0).catch(() => {});
+    await fh.writeFile(`${valueStr}\n`, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      throw new CgroupError(
+        'CGROUP_LIMIT_FILE_MISSING',
+        `Missing required cgroup limit file ${filePath}`,
+        err
+      );
+    }
+    throw new CgroupError(
+      'CGROUP_LIMIT_WRITE_FAILED',
+      `Unable to write cgroup limit ${filePath}: ${err.message}`,
+      err
+    );
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => {});
+    }
+  }
+}
+
+async function readCgroupSingleValue(filePath) {
+  let raw;
+  try {
+    raw = await fs.readFile(filePath, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      throw new CgroupError(
+        'CGROUP_LIMIT_FILE_MISSING',
+        `Missing required cgroup limit file ${filePath}`,
+        err
+      );
+    }
+    throw new CgroupError(
+      'CGROUP_LIMIT_UNREADABLE',
+      `Unable to read cgroup limit file ${filePath}: ${err.message}`,
+      err
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new CgroupError(
+      'CGROUP_LIMIT_MALFORMED',
+      `Empty cgroup limit file ${filePath}`
+    );
+  }
+  return trimmed;
+}
+
+async function verifySingleIntOrMaxLimit(filePath, expectedStr, errorCode, label) {
+  const actual = await readCgroupSingleValue(filePath);
+  if (actual !== 'max' && !/^\d+$/.test(actual)) {
+    throw new CgroupError(
+      'CGROUP_LIMIT_MALFORMED',
+      `Malformed ${label} value "${actual}" in ${filePath}`
+    );
+  }
+  if (actual !== expectedStr) {
+    throw new CgroupError(
+      errorCode,
+      `Unexpected ${label} in ${filePath}: expected "${expectedStr}", got "${actual}"`
+    );
+  }
+  return actual;
+}
+
+async function verifyServiceParentLimits(baseDir, serviceLimits) {
+  await verifySingleIntOrMaxLimit(
+    path.join(baseDir, 'memory.max'),
+    String(serviceLimits.memoryMaxBytes),
+    'CGROUP_SERVICE_LIMITS_MISMATCH',
+    'service memory.max'
+  );
+  await verifySingleIntOrMaxLimit(
+    path.join(baseDir, 'memory.high'),
+    String(serviceLimits.memoryHighBytes),
+    'CGROUP_SERVICE_LIMITS_MISMATCH',
+    'service memory.high'
+  );
+  await verifySingleIntOrMaxLimit(
+    path.join(baseDir, 'memory.swap.max'),
+    String(serviceLimits.memorySwapMaxBytes),
+    'CGROUP_SERVICE_LIMITS_MISMATCH',
+    'service memory.swap.max'
+  );
+  await verifySingleIntOrMaxLimit(
+    path.join(baseDir, 'pids.max'),
+    String(serviceLimits.pidsMax),
+    'CGROUP_SERVICE_LIMITS_MISMATCH',
+    'service pids.max'
+  );
+
+  const cpuPath = path.join(baseDir, 'cpu.max');
+  const cpuRaw = await readCgroupSingleValue(cpuPath);
+  const cpuParts = cpuRaw.split(/\s+/);
+  if (
+    cpuParts.length !== 2 ||
+    (cpuParts[0] !== 'max' && !/^\d+$/.test(cpuParts[0])) ||
+    !/^\d+$/.test(cpuParts[1])
+  ) {
+    throw new CgroupError(
+      'CGROUP_LIMIT_MALFORMED',
+      `Malformed service cpu.max "${cpuRaw}" in ${cpuPath}`
+    );
+  }
+  const normalizedCpu = cpuParts.join(' ');
+  if (normalizedCpu !== serviceLimits.cpuMax) {
+    throw new CgroupError(
+      'CGROUP_SERVICE_LIMITS_MISMATCH',
+      `Unexpected service cpu.max in ${cpuPath}: expected "${serviceLimits.cpuMax}", got "${normalizedCpu}"`
+    );
+  }
+}
+
+async function verifyStandardProfileCompatibility(baseDir) {
+  const memMaxPath = path.join(baseDir, 'memory.max');
+  let raw;
+  try {
+    raw = (await fs.readFile(memMaxPath, 'utf8')).trim();
+  } catch (err) {
+    if (err.code === 'ENOENT') return;
+    throw new CgroupError(
+      'CGROUP_LIMIT_UNREADABLE',
+      `Unable to inspect service memory.max ${memMaxPath}: ${err.message}`,
+      err
+    );
+  }
+  if (/^\d+$/.test(raw)) {
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isSafeInteger(parsed) && parsed < 536870912) {
+      throw new CgroupError(
+        'CGROUP_PROFILE_CONFLICT',
+        `Conflicting configuration: RUNNER_RESOURCE_PROFILE=standard (512 MiB ceiling) cannot run under smaller systemd service memory.max (${parsed} bytes)`
+      );
+    }
+  }
+}
+
+async function verifyAggregateCgroupLimits(jobsParent, aggregateLimits) {
+  await verifySingleIntOrMaxLimit(
+    path.join(jobsParent, 'memory.max'),
+    String(aggregateLimits.memoryMaxBytes),
+    'CGROUP_LIMIT_VERIFY_FAILED',
+    'aggregate memory.max'
+  );
+  await verifySingleIntOrMaxLimit(
+    path.join(jobsParent, 'memory.swap.max'),
+    String(aggregateLimits.memorySwapMaxBytes),
+    'CGROUP_LIMIT_VERIFY_FAILED',
+    'aggregate memory.swap.max'
+  );
+  await verifySingleIntOrMaxLimit(
+    path.join(jobsParent, 'pids.max'),
+    String(aggregateLimits.pidsMax),
+    'CGROUP_LIMIT_VERIFY_FAILED',
+    'aggregate pids.max'
+  );
+}
+
+async function initializeAggregateCgroupLimits(jobsParent, aggregateLimits, options = {}) {
+  const writeFn = options.writeLimitFn || null;
+  await writeCgroupLimit(
+    path.join(jobsParent, 'memory.max'),
+    String(aggregateLimits.memoryMaxBytes),
+    writeFn
+  );
+  await writeCgroupLimit(
+    path.join(jobsParent, 'memory.swap.max'),
+    String(aggregateLimits.memorySwapMaxBytes),
+    writeFn
+  );
+  await writeCgroupLimit(
+    path.join(jobsParent, 'pids.max'),
+    String(aggregateLimits.pidsMax),
+    writeFn
+  );
+  await verifyAggregateCgroupLimits(jobsParent, aggregateLimits);
+}
+
 async function prepareJobsCgroupParent(options = {}) {
   const profile = getCgroupProfile(options);
+  const resourceProfileName = resolveResourceProfile(options.resourceProfile);
+  const profileDef = getProfileDefinition(resourceProfileName);
+
+  if (resourceProfileName === RESOURCE_PROFILES.AZURE_SMALL && !profile.requireDelegatedSubtree) {
+    throw new CgroupError(
+      'CGROUP_AZURE_SMALL_REQUIRES_EC2',
+      'azure-small resource profile requires host-native CGROUP_PROFILE=ec2 delegated service hierarchy'
+    );
+  }
+
   await detectCgroupV2Mount(profile.cgroupRoot, options.mountsPath);
 
   const baseDir = await resolveBaseCgroupDir(profile, options);
@@ -465,6 +669,12 @@ async function prepareJobsCgroupParent(options = {}) {
   }
   if (needsEnableOnBase) {
     await enableSubtreeControllers(baseDir);
+  }
+
+  if (profileDef.serviceCgroup) {
+    await verifyServiceParentLimits(baseDir, profileDef.serviceCgroup);
+  } else if (resourceProfileName === RESOURCE_PROFILES.STANDARD && (profile.requireDelegatedSubtree || options.verifyServiceLimits === true)) {
+    await verifyStandardProfileCompatibility(baseDir);
   }
 
   const jobsParent = path.join(baseDir, profile.jobsSubdir);
@@ -488,13 +698,31 @@ async function prepareJobsCgroupParent(options = {}) {
   }
   await enableSubtreeControllers(jobsParent);
 
-  return { profile, cgroupRoot: profile.cgroupRoot, baseDir, jobsParent };
+  if (profileDef.aggregateCgroup && options.deferAggregateLimits !== true) {
+    if (options.initializeAggregate === true) {
+      await initializeAggregateCgroupLimits(jobsParent, profileDef.aggregateCgroup, options);
+    } else {
+      await verifyAggregateCgroupLimits(jobsParent, profileDef.aggregateCgroup);
+    }
+  }
+
+  return {
+    profile,
+    resourceProfile: resourceProfileName,
+    cgroupRoot: profile.cgroupRoot,
+    baseDir,
+    jobsParent,
+  };
 }
 
 async function createJobCgroup(jobId, options = {}) {
   validateJobId(jobId);
-  const { profile, cgroupRoot, baseDir, jobsParent } =
-    await prepareJobsCgroupParent(options);
+  const { profile, resourceProfile, cgroupRoot, baseDir, jobsParent } =
+    await prepareJobsCgroupParent({
+      ...options,
+      deferAggregateLimits: false,
+      initializeAggregate: false,
+    });
 
   const jobCgroupDir = path.join(jobsParent, jobId);
   try {
@@ -513,6 +741,7 @@ async function createJobCgroup(jobId, options = {}) {
   return {
     jobId,
     profile,
+    resourceProfile,
     cgroupRoot,
     baseDir,
     jobsParent,
@@ -914,6 +1143,132 @@ async function readCgroupTelemetry(jobCgroupDir) {
   };
 }
 
+async function readLocalMemoryEvents(cgroupDir, { required = false, readFileFn = fs.readFile } = {}) {
+  if (!cgroupDir) {
+    if (required) {
+      throw new CgroupError(
+        'CGROUP_PARENT_TELEMETRY_MISSING',
+        'Missing cgroup directory path for required memory.events.local telemetry'
+      );
+    }
+    return { present: false, oomDetected: null, events: null };
+  }
+  const localEventsPath = path.join(cgroupDir, 'memory.events.local');
+  let raw;
+  try {
+    raw = await readFileFn(localEventsPath, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      if (required) {
+        throw new CgroupError(
+          'CGROUP_PARENT_TELEMETRY_MISSING',
+          `Missing required parent telemetry file ${localEventsPath}`,
+          err
+        );
+      }
+      return { present: false, oomDetected: null, events: null };
+    }
+    throw new CgroupError(
+      required ? 'CGROUP_PARENT_TELEMETRY_UNREADABLE' : 'CGROUP_TELEMETRY_UNREADABLE',
+      `Unable to read ${localEventsPath}: ${err.message}`,
+      err
+    );
+  }
+
+  let parsed;
+  try {
+    parsed = parseKeyValueMetrics(raw, localEventsPath);
+    const missing = ['oom', 'oom_kill'].filter(
+      (k) => !Object.prototype.hasOwnProperty.call(parsed, k)
+    );
+    if (missing.length > 0) {
+      throw new CgroupError(
+        required ? 'CGROUP_PARENT_TELEMETRY_MALFORMED' : 'CGROUP_TELEMETRY_MISSING_KEY',
+        `Missing required memory.events.local key(s) in ${localEventsPath}: ${missing.join(', ')}`
+      );
+    }
+  } catch (err) {
+    if (required) {
+      if (err instanceof CgroupError && err.code === 'CGROUP_PARENT_TELEMETRY_MALFORMED') {
+        throw err;
+      }
+      throw new CgroupError(
+        'CGROUP_PARENT_TELEMETRY_MALFORMED',
+        `Invalid required parent telemetry in ${localEventsPath}: ${err.message}`,
+        err
+      );
+    }
+    throw err;
+  }
+
+  const oomDetected =
+    parsed.oom > 0 ||
+    parsed.oom_kill > 0 ||
+    (parsed.oom_group_kill ?? 0) > 0;
+  return { present: true, oomDetected, events: { ...parsed } };
+}
+
+async function checkParentLocalOom({
+  baseDir,
+  jobsParent,
+  daemonSubdir = 'oj-daemon',
+  checkBase = false,
+  required = false,
+} = {}) {
+  const aggregateLocal = await readLocalMemoryEvents(jobsParent, { required });
+  const daemonDir = baseDir ? path.join(baseDir, daemonSubdir) : null;
+  const daemonLocal = await readLocalMemoryEvents(daemonDir, { required });
+  const inspectBase = Boolean(checkBase || required);
+  const serviceLocal = inspectBase
+    ? await readLocalMemoryEvents(baseDir, { required })
+    : { present: false, oomDetected: null, events: null };
+
+  const daemonOrServiceConfirmedTrue =
+    daemonLocal.oomDetected === true || serviceLocal.oomDetected === true;
+  const daemonOrServiceAnyFalse =
+    daemonLocal.oomDetected === false || serviceLocal.oomDetected === false;
+
+  return {
+    aggregateOomKilled: aggregateLocal.oomDetected,
+    daemonOomKilled: daemonOrServiceConfirmedTrue
+      ? true
+      : daemonOrServiceAnyFalse
+        ? false
+        : null,
+    serviceOomKilled: serviceLocal.oomDetected,
+    aggregateLocalEvents: aggregateLocal.events,
+    daemonLocalEvents: daemonLocal.events,
+    serviceLocalEvents: serviceLocal.events,
+  };
+}
+
+async function assertParentLocalOomClean(options = {}) {
+  const status = await checkParentLocalOom({
+    ...options,
+    checkBase: true,
+    required: true,
+  });
+  if (status.serviceOomKilled === true) {
+    throw new CgroupError(
+      'DAEMON_CGROUP_OOM',
+      'Service parent cgroup memory.events.local reports non-zero OOM counter'
+    );
+  }
+  if (status.daemonOomKilled === true) {
+    throw new CgroupError(
+      'DAEMON_CGROUP_OOM',
+      'Runner daemon cgroup memory.events.local reports non-zero OOM counter'
+    );
+  }
+  if (status.aggregateOomKilled === true) {
+    throw new CgroupError(
+      'AGGREGATE_CGROUP_OOM',
+      'Aggregate jobs cgroup memory.events.local reports non-zero OOM counter'
+    );
+  }
+  return status;
+}
+
 module.exports = {
   REQUIRED_CONTROLLERS,
   CgroupError,
@@ -921,13 +1276,20 @@ module.exports = {
   getCgroupProfile,
   detectCgroupV2Mount,
   readSelfCgroupRelPath,
+  validateProductionServiceSubtree,
   verifyControllers,
   readPids,
   resolveBaseCgroupDir,
+  verifyServiceParentLimits,
+  verifyAggregateCgroupLimits,
+  initializeAggregateCgroupLimits,
   prepareJobsCgroupParent,
   createJobCgroup,
   killCgroupProcesses,
   cleanupJobCgroup,
   verifyJobCgroupsRemoved,
   readCgroupTelemetry,
+  readLocalMemoryEvents,
+  checkParentLocalOom,
+  assertParentLocalOomClean,
 };

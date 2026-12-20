@@ -1,6 +1,18 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { prepareJobsCgroupParent, cleanupJobCgroup } = require('./cgroups');
+const {
+  CgroupError,
+  prepareJobsCgroupParent,
+  cleanupJobCgroup,
+  readPids,
+  initializeAggregateCgroupLimits,
+  assertParentLocalOomClean,
+} = require('./cgroups');
+const {
+  RESOURCE_PROFILES,
+  getProfileDefinition,
+  resolveResourceProfile,
+} = require('./resourceLimits');
 const { DEFAULT_JOBS_DIR, cleanupJobWorkspace } = require('./workspace');
 const {
   readCleanupFailureState,
@@ -36,11 +48,16 @@ async function persistStartupFailureIfEnabled(reason, options) {
 async function verifyRunnerStartupEnvironment(options = {}) {
   const jobsRoot = path.resolve(options.jobsRoot || DEFAULT_JOBS_DIR);
   const cgroupOptions = options.cgroupOptions || null;
+  const resourceProfile = resolveResourceProfile(options.resourceProfile);
   const stateOptions = options.stateOptions || {};
   const hasMockCgroupOptions = Boolean(cgroupOptions && Object.keys(cgroupOptions).length > 0);
   const prepareParentFn = options.prepareJobsCgroupParent || prepareJobsCgroupParent;
   const cleanupCgroupFn = options.cleanupJobCgroup || cleanupJobCgroup;
   const cleanupWorkspaceFn = options.cleanupJobWorkspace || cleanupJobWorkspace;
+  const readPidsFn = options.readPids || readPids;
+  const initAggregateFn =
+    options.initializeAggregateCgroupLimits || initializeAggregateCgroupLimits;
+  const assertParentOomFn = options.assertParentLocalOomClean || assertParentLocalOomClean;
 
   // Fail closed first if unresolved cleanup-failure state exists on disk (or is corrupted/unreadable).
   // An ordinary service restart must never silently wipe prior unresolved failure state.
@@ -73,7 +90,16 @@ async function verifyRunnerStartupEnvironment(options = {}) {
   let cleanupAttempted = false;
 
   try {
-    const { jobsParent } = await prepareParentFn(cgroupOptions || {});
+    // Steps 1-3: Validate delegated service hierarchy, service-parent limits, daemon evacuation, and jobsParent creation
+    // while deferring azure-small aggregate limit initialization until residual cleanup is confirmed complete.
+    const { profile, baseDir, jobsParent } = await prepareParentFn({
+      ...(cgroupOptions || {}),
+      resourceProfile,
+      deferAggregateLimits: true,
+      initializeAggregate: false,
+    });
+
+    // Steps 4-5: Identify and clean residual job cgroups
     const cgroupEntries = await fs.readdir(jobsParent, { withFileTypes: true });
     for (const entry of cgroupEntries) {
       if (!entry.isDirectory()) continue;
@@ -98,6 +124,7 @@ async function verifyRunnerStartupEnvironment(options = {}) {
       };
     }
 
+    // Steps 5-6: Clean and verify residual job-* workspaces
     let workspaceEntries = [];
     try {
       workspaceEntries = await fs.readdir(jobsRoot, { withFileTypes: true });
@@ -121,6 +148,32 @@ async function verifyRunnerStartupEnvironment(options = {}) {
       cleanedWorkspaces += 1;
     }
 
+    // Step 7: Verify jobsParent remains process-free before initializing aggregate limits
+    const directPids = await readPidsFn(jobsParent);
+    if (directPids.length > 0) {
+      throw new CgroupError(
+        'CGROUP_PARENT_NOT_PROCESS_FREE',
+        `Jobs cgroup parent ${jobsParent} is not process-free before aggregate limit initialization (PIDs: ${directPids.join(', ')})`
+      );
+    }
+
+    // Steps 8-9: Initialize and read back azure-small aggregate limits after clean state confirmation
+    const profileDef = getProfileDefinition(resourceProfile);
+    if (profileDef.aggregateCgroup) {
+      await initAggregateFn(jobsParent, profileDef.aggregateCgroup, cgroupOptions || {});
+    }
+
+    // Step 10: Verify required parent-local OOM telemetry for azure-small
+    if (resourceProfile === RESOURCE_PROFILES.AZURE_SMALL) {
+      await assertParentOomFn({
+        baseDir,
+        jobsParent,
+        daemonSubdir: profile?.daemonSubdir || 'oj-daemon',
+        checkBase: true,
+      });
+    }
+
+    // Step 11: Mark startup verified only after all preceding steps succeed
     return {
       verified: true,
       cleanupFailed: false,

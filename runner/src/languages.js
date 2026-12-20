@@ -1,3 +1,5 @@
+const { RESOURCE_PROFILES, resolveResourceProfile } = require('./resourceLimits');
+
 const LANGUAGES = Object.freeze({
   c: Object.freeze({
     language: 'c',
@@ -80,17 +82,48 @@ const LANGUAGES = Object.freeze({
   }),
 });
 
+const AZURE_SMALL_JAVA_OVERRIDES = Object.freeze({
+  compileCommand: Object.freeze([
+    '/opt/toolchain/bin/javac',
+    '-J-Xmx192m',
+    '-J-Xms32m',
+    '-J-XX:ActiveProcessorCount=1',
+    '-d',
+    '/sandbox/build',
+    '/sandbox/src/Main.java',
+  ]),
+  executeCommand: Object.freeze([
+    '/opt/toolchain/bin/java',
+    '-Xmx192m',
+    '-Xms32m',
+    '-XX:ActiveProcessorCount=1',
+    '-Djava.io.tmpdir=/sandbox/tmp',
+    '-cp',
+    '/sandbox/build',
+    'Main',
+  ]),
+});
+
 const SUPPORTED_LANGUAGES = Object.freeze(Object.keys(LANGUAGES));
 
-function getLanguageConfig(language) {
+function getLanguageConfig(language, options = {}) {
+  const profile = resolveResourceProfile(options.resourceProfile);
   if (typeof language !== 'string' || !Object.prototype.hasOwnProperty.call(LANGUAGES, language)) {
     throw new Error(`Unsupported language: "${language}"`);
   }
-  return LANGUAGES[language];
+  const base = LANGUAGES[language];
+  if (language === 'java' && profile === RESOURCE_PROFILES.AZURE_SMALL) {
+    return Object.freeze({
+      ...base,
+      ...AZURE_SMALL_JAVA_OVERRIDES,
+    });
+  }
+  return base;
 }
 
 module.exports = {
   LANGUAGES,
+  AZURE_SMALL_JAVA_OVERRIDES,
   SUPPORTED_LANGUAGES,
   getLanguageConfig,
 };

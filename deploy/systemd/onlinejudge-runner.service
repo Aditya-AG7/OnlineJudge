@@ -10,12 +10,21 @@ User=oj-runner
 Group=oj-runner
 Delegate=cpu memory pids
 CPUAccounting=yes
+CPUQuota=125%
+CPUQuotaPeriodSec=100ms
 MemoryAccounting=yes
+MemoryHigh=384M
+MemoryMax=448M
+MemorySwapMax=0
 TasksAccounting=yes
+TasksMax=128
+OOMPolicy=continue
 
 WorkingDirectory=/opt/onlinejudge/current/runner
 Environment=NODE_ENV=production
 Environment=CGROUP_PROFILE=ec2
+Environment=RUNNER_RESOURCE_PROFILE=azure-small
+Environment=RUNNER_MAX_CONCURRENT_JOBS=1
 Environment=EC2_CGROUP_SERVICE_PATH=/system.slice/onlinejudge-runner.service
 Environment=ONLINEJUDGE_BASE_DIR=/opt/onlinejudge/current
 Environment=NSJAIL_BIN=/opt/onlinejudge/current/bin/nsjail

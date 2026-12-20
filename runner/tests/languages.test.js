@@ -48,3 +48,50 @@ test('getLanguageConfig rejects unsupported languages', () => {
   assert.throws(() => getLanguageConfig(''), /Unsupported language/);
   assert.throws(() => getLanguageConfig(null), /Unsupported language/);
 });
+
+test('getLanguageConfig returns standard Java commands by default and azure-small Java commands when azure-small is active', () => {
+  const stdJava = getLanguageConfig('java', { resourceProfile: 'standard' });
+  assert.deepEqual(stdJava.compileCommand, [
+    '/opt/toolchain/bin/javac',
+    '-J-Xmx256m',
+    '-d',
+    '/sandbox/build',
+    '/sandbox/src/Main.java',
+  ]);
+  assert.deepEqual(stdJava.executeCommand, [
+    '/opt/toolchain/bin/java',
+    '-Xmx256m',
+    '-Djava.io.tmpdir=/sandbox/tmp',
+    '-cp',
+    '/sandbox/build',
+    'Main',
+  ]);
+
+  const azJava = getLanguageConfig('java', { resourceProfile: 'azure-small' });
+  assert.deepEqual(azJava.compileCommand, [
+    '/opt/toolchain/bin/javac',
+    '-J-Xmx192m',
+    '-J-Xms32m',
+    '-J-XX:ActiveProcessorCount=1',
+    '-d',
+    '/sandbox/build',
+    '/sandbox/src/Main.java',
+  ]);
+  assert.deepEqual(azJava.executeCommand, [
+    '/opt/toolchain/bin/java',
+    '-Xmx192m',
+    '-Xms32m',
+    '-XX:ActiveProcessorCount=1',
+    '-Djava.io.tmpdir=/sandbox/tmp',
+    '-cp',
+    '/sandbox/build',
+    'Main',
+  ]);
+  assert.deepEqual(azJava.expectedBuildArtifacts, ['Main.class']);
+  assert.equal(azJava.executeBuildMode, 'ro');
+
+  // Non-Java language commands remain identical under azure-small
+  for (const lang of ['c', 'cpp', 'python', 'javascript']) {
+    assert.deepEqual(getLanguageConfig(lang, { resourceProfile: 'azure-small' }), LANGUAGES[lang]);
+  }
+});

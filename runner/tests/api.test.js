@@ -467,3 +467,259 @@ test('Runner fails closed when startupCleanupVerified is false and cleans orphan
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('parseMaxConcurrentJobs and createConcurrencyLimiter enforce strict single-job concurrency for azure-small', () => {
+  const {
+    DEFAULT_MAX_CONCURRENT_JOBS,
+    parseMaxConcurrentJobs,
+    createConcurrencyLimiter,
+  } = require('../src/concurrency');
+
+  assert.equal(parseMaxConcurrentJobs(undefined, { resourceProfile: 'standard' }), DEFAULT_MAX_CONCURRENT_JOBS);
+  assert.equal(parseMaxConcurrentJobs('1', { resourceProfile: 'azure-small' }), 1);
+
+  for (const badVal of [undefined, '', '2', '0', '-1', '1abc', '1.5', 2, 0]) {
+    assert.throws(
+      () => parseMaxConcurrentJobs(badVal, { resourceProfile: 'azure-small' }),
+      /azure-small profile requires RUNNER_MAX_CONCURRENT_JOBS=1|positive integer/
+    );
+  }
+  assert.throws(
+    () => createConcurrencyLimiter(2, { resourceProfile: 'azure-small' }),
+    /azure-small profile requires maxConcurrentJobs=1/
+  );
+  for (const fallbackStd of [undefined, '', '0', '-1', 'abc', 0]) {
+    assert.equal(
+      parseMaxConcurrentJobs(fallbackStd, { resourceProfile: 'standard' }),
+      DEFAULT_MAX_CONCURRENT_JOBS
+    );
+  }
+});
+
+test('azure-small API status exposes resource_profile, enforces 1-slot concurrency, and restores capacity', async () => {
+  let releaseJob;
+  const gate = new Promise((r) => {
+    releaseJob = r;
+  });
+  let jobStartedResolve;
+  const jobStarted = new Promise((r) => {
+    jobStartedResolve = r;
+  });
+
+  const app = createApp({
+    getSecret: () => 'sec',
+    resourceProfile: 'azure-small',
+    maxConcurrentJobs: 1,
+    startupCleanupVerified: true,
+    executeJob: async () => {
+      jobStartedResolve();
+      await gate;
+      return {
+        status: RESULT_STATUS.SUCCESS,
+        compile: null,
+        executions: [{ status: RESULT_STATUS.SUCCESS, stdout: 'ok\n', stderr: '', durationMs: 5, memoryPeakBytes: 1024 }],
+      };
+    },
+  });
+
+  await withServer(app, async (baseUrl) => {
+    const stInitial = await (
+      await fetch(`${baseUrl}/api/v1/status`, { headers: { authorization: 'Bearer sec' } })
+    ).json();
+    assert.equal(stInitial.resource_profile, 'azure-small');
+    assert.equal(stInitial.accepting_jobs, true);
+
+    const p1 = fetch(`${baseUrl}/api/v1/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer sec' },
+      body: JSON.stringify({ language: 'python', source_code: 'print(1)' }),
+    });
+    await jobStarted;
+
+    // Second simultaneous request rejected with 503
+    const r2 = await fetch(`${baseUrl}/api/v1/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer sec' },
+      body: JSON.stringify({ language: 'python', source_code: 'print(2)' }),
+    });
+    assert.equal(r2.status, 503);
+
+    releaseJob();
+    const res1 = await p1;
+    assert.equal(res1.status, 200);
+
+    // Capacity restored after clean completion
+    const r3 = await fetch(`${baseUrl}/api/v1/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer sec' },
+      body: JSON.stringify({ language: 'python', source_code: 'print(3)' }),
+    });
+    assert.equal(r3.status, 200);
+  });
+});
+
+test('azure-small runtime limit verification failure returns 500 and latches runner unavailable', async () => {
+  const app = createApp({
+    getSecret: () => 'sec',
+    resourceProfile: 'azure-small',
+    maxConcurrentJobs: 1,
+    startupCleanupVerified: true,
+    executeJob: async () => ({
+      status: RESULT_STATUS.INTERNAL_ERROR,
+      cleanupFailed: false,
+      resourceLimitFailed: true,
+      compile: null,
+      executions: [],
+      error: { code: 'CGROUP_LIMIT_VERIFY_FAILED', message: 'aggregate memory.max mismatch' },
+    }),
+  });
+
+  await withServer(app, async (baseUrl) => {
+    const r1 = await fetch(`${baseUrl}/api/v1/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer sec' },
+      body: JSON.stringify({ language: 'python', source_code: 'print(1)' }),
+    });
+    assert.equal(r1.status, 500);
+
+    const st = await (
+      await fetch(`${baseUrl}/api/v1/status`, { headers: { authorization: 'Bearer sec' } })
+    ).json();
+    assert.equal(st.status, 'unavailable');
+    assert.equal(st.accepting_jobs, false);
+    assert.equal(st.cleanup_failed, true);
+
+    const r2 = await fetch(`${baseUrl}/api/v1/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer sec' },
+      body: JSON.stringify({ language: 'python', source_code: 'print(1)' }),
+    });
+    assert.equal(r2.status, 503);
+  });
+});
+
+test('azure-small /run with real executeJob propagates CGROUP_PARENT_TELEMETRY_MISSING as 500 and latches 503 even if persistence fails', async () => {
+  const { executeJob } = require('../src/executionEngine');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const os = require('node:os');
+
+  const jobsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'oj-api-prop-run-'));
+  let persistedCalls = 0;
+  try {
+    const app = createApp({
+      getSecret: () => 'sec',
+      resourceProfile: 'azure-small',
+      maxConcurrentJobs: 1,
+      startupCleanupVerified: true,
+      executeJob: (req) =>
+        executeJob(
+          { ...req, resourceProfile: 'azure-small', workspaceOptions: { jobsRoot } },
+          {
+            runSandboxedJob: async () => {
+              const err = new Error('Required parent memory.events.local is missing');
+              err.code = 'CGROUP_PARENT_TELEMETRY_MISSING';
+              throw err;
+            },
+            verifyJobCgroupsRemoved: async () => ({ ok: true, remaining: [] }),
+          }
+        ),
+      onCleanupFailure: async () => {
+        persistedCalls += 1;
+        throw new Error('disk full');
+      },
+    });
+
+    await withServer(app, async (baseUrl) => {
+      const r1 = await fetch(`${baseUrl}/api/v1/run`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer sec' },
+        body: JSON.stringify({ language: 'python', source_code: 'print(1)' }),
+      });
+      assert.equal(r1.status, 500);
+      assert.equal(persistedCalls, 1);
+
+      const st = await (
+        await fetch(`${baseUrl}/api/v1/status`, { headers: { authorization: 'Bearer sec' } })
+      ).json();
+      assert.equal(st.status, 'unavailable');
+      assert.equal(st.accepting_jobs, false);
+      assert.equal(st.cleanup_failed, true);
+
+      const r2 = await fetch(`${baseUrl}/api/v1/run`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer sec' },
+        body: JSON.stringify({ language: 'python', source_code: 'print(2)' }),
+      });
+      assert.equal(r2.status, 503);
+    });
+  } finally {
+    fs.rmSync(jobsRoot, { recursive: true, force: true });
+  }
+});
+
+test('azure-small /evaluate with real executeJob propagates CGROUP_PARENT_TELEMETRY_MALFORMED as 500 and latches 503', async () => {
+  const { executeJob } = require('../src/executionEngine');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const os = require('node:os');
+
+  const jobsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'oj-api-prop-eval-'));
+  let persistedCalls = 0;
+  try {
+    const app = createApp({
+      getSecret: () => 'sec',
+      resourceProfile: 'azure-small',
+      maxConcurrentJobs: 1,
+      startupCleanupVerified: true,
+      executeJob: (req) =>
+        executeJob(
+          { ...req, resourceProfile: 'azure-small', workspaceOptions: { jobsRoot } },
+          {
+            runSandboxedJob: async () => {
+              const err = new Error('Required parent memory.events.local is malformed');
+              err.code = 'CGROUP_PARENT_TELEMETRY_MALFORMED';
+              throw err;
+            },
+            verifyJobCgroupsRemoved: async () => ({ ok: true, remaining: [] }),
+          }
+        ),
+      onCleanupFailure: async () => {
+        persistedCalls += 1;
+      },
+    });
+
+    await withServer(app, async (baseUrl) => {
+      const r1 = await fetch(`${baseUrl}/api/v1/evaluate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer sec' },
+        body: JSON.stringify({
+          language: 'python',
+          source_code: 'print(1)',
+          test_cases: [{ id: 't0', input: '', expected_output: '1\n' }],
+        }),
+      });
+      assert.equal(r1.status, 500);
+      assert.equal(persistedCalls, 1);
+
+      const st = await (
+        await fetch(`${baseUrl}/api/v1/status`, { headers: { authorization: 'Bearer sec' } })
+      ).json();
+      assert.equal(st.status, 'unavailable');
+      assert.equal(st.accepting_jobs, false);
+
+      const r2 = await fetch(`${baseUrl}/api/v1/evaluate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer sec' },
+        body: JSON.stringify({
+          language: 'python',
+          source_code: 'print(1)',
+          test_cases: [{ id: 't0', input: '', expected_output: '1\n' }],
+        }),
+      });
+      assert.equal(r2.status, 503);
+    });
+  } finally {
+    fs.rmSync(jobsRoot, { recursive: true, force: true });
+  }
+});

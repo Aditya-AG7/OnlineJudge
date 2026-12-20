@@ -3,6 +3,9 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { createApp } = require('./src/app');
+const { getCgroupProfile, validateProductionServiceSubtree } = require('./src/cgroups');
+const { parseMaxConcurrentJobs } = require('./src/concurrency');
+const { RESOURCE_PROFILES, resolveResourceProfile } = require('./src/resourceLimits');
 const {
   verifyRunnerStartupEnvironment,
   verifyRunnerShutdownClean,
@@ -163,11 +166,16 @@ const startupState = {
   verified: false,
   cleanupFailed: false,
   reason: 'Startup cleanup verification pending',
+  resourceProfile: null,
 };
 
 const app = createApp({
   getStartupCleanupVerified: () => startupState.verified,
   getCleanupFailed: () => startupState.cleanupFailed,
+  getResourceProfile: () =>
+    startupState.resourceProfile !== null
+      ? startupState.resourceProfile
+      : resolveResourceProfile(),
   onCleanupFailure: async ({ reason, source, runnerInstanceId, jobId }) => {
     startupState.cleanupFailed = true;
     await persistCleanupFailureState({ reason, source, runnerInstanceId, jobId });
@@ -177,8 +185,11 @@ const app = createApp({
 function startRunnerServer({ env = process.env } = {}) {
   const bindConfig = resolveRunnerBindConfig(env);
   const drainTimeoutMs = resolveShutdownGraceMs(env);
+  const resourceProfile = resolveResourceProfile(env.RUNNER_RESOURCE_PROFILE);
+  parseMaxConcurrentJobs(env.RUNNER_MAX_CONCURRENT_JOBS, { resourceProfile });
+  startupState.resourceProfile = resourceProfile;
 
-  verifyRunnerStartupEnvironment({ persistOnFailure: true })
+  verifyRunnerStartupEnvironment({ persistOnFailure: true, resourceProfile })
     .then((res) => {
       startupState.verified = Boolean(res.verified);
       startupState.cleanupFailed = Boolean(res.cleanupFailed || res.persistentCleanupFailed);
@@ -468,9 +479,12 @@ async function runRunnerStartupPreflight({
   createServerFn = net.createServer,
   bindTimeoutMs = 3000,
   fsModule = fs,
+  cgroupRoot = env.EC2_CGROUP_V2_ROOT || '/sys/fs/cgroup',
 } = {}) {
   const bindConfig = resolveRunnerBindConfig(env);
   resolveShutdownGraceMs(env);
+  const resourceProfile = resolveResourceProfile(env.RUNNER_RESOURCE_PROFILE);
+  parseMaxConcurrentJobs(env.RUNNER_MAX_CONCURRENT_JOBS, { resourceProfile });
   await verifyBindHostInterface(bindConfig.host, {
     interfacesFn,
     createServerFn,
@@ -495,9 +509,53 @@ async function runRunnerStartupPreflight({
       throw new Error('JOBS_DIR and RUNNER_STATE_DIR must be real non-symlink directories');
     }
     fsModule.accessSync(nsjailBin, fsModule.constants.X_OK);
+
+    const cgroupProfileName = env.CGROUP_PROFILE || 'ec2';
+    const serviceSubtree = env.EC2_CGROUP_SERVICE_PATH;
+    if (resourceProfile === RESOURCE_PROFILES.AZURE_SMALL) {
+      if (cgroupProfileName !== 'ec2') {
+        throw new Error(
+          `Invalid configuration: azure-small resource profile requires CGROUP_PROFILE=ec2 (got "${cgroupProfileName}")`
+        );
+      }
+      const cgProfile = getCgroupProfile({
+        profile: 'ec2',
+        cgroupRoot,
+        servicePath: serviceSubtree,
+      });
+      validateProductionServiceSubtree(serviceSubtree, cgProfile);
+    } else if (cgroupProfileName === 'ec2' && serviceSubtree) {
+      const cgProfile = getCgroupProfile({
+        profile: 'ec2',
+        cgroupRoot,
+        servicePath: serviceSubtree,
+      });
+      const validatedRel = validateProductionServiceSubtree(serviceSubtree, cgProfile);
+      const cleanRel = validatedRel.replace(/^\/+/, '');
+      const serviceMemMaxPath = path.join(path.resolve(cgroupRoot), cleanRel, 'memory.max');
+      try {
+        const rawMax = fsModule.readFileSync(serviceMemMaxPath, 'utf8').trim();
+        if (/^\d+$/.test(rawMax)) {
+          const parsedMax = Number.parseInt(rawMax, 10);
+          if (Number.isSafeInteger(parsedMax) && parsedMax < 536870912) {
+            throw new Error(
+              `Conflicting configuration: RUNNER_RESOURCE_PROFILE=standard (512 MiB ceiling) cannot run under smaller systemd service memory.max (${parsedMax} bytes)`
+            );
+          }
+        }
+      } catch (err) {
+        if (err && err.code !== 'ENOENT') {
+          throw err;
+        }
+      }
+    }
+  } else if (resourceProfile === RESOURCE_PROFILES.AZURE_SMALL) {
+    throw new Error(
+      'Invalid configuration: azure-small resource profile requires production host-native CGROUP_PROFILE=ec2 delegated service hierarchy'
+    );
   }
 
-  return { ok: true, bindConfig };
+  return { ok: true, bindConfig, resourceProfile };
 }
 
 async function runPreflightCli({

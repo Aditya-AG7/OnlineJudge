@@ -1187,3 +1187,316 @@ test('verifyRunnerStartupEnvironment marks cleanupFailed=true and persists state
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('runRunnerStartupPreflight and systemd template enforce azure-small profile, concurrency=1, and conflict detection', async () => {
+  const unitText = await fs.readFile(
+    path.resolve(__dirname, '../../deploy/systemd/onlinejudge-runner.service'),
+    'utf8'
+  );
+  assert.match(unitText, /^Environment=RUNNER_RESOURCE_PROFILE=azure-small$/m);
+  assert.match(unitText, /^Environment=RUNNER_MAX_CONCURRENT_JOBS=1$/m);
+  assert.match(unitText, /^MemoryHigh=384M$/m);
+  assert.match(unitText, /^MemoryMax=448M$/m);
+  assert.match(unitText, /^MemorySwapMax=0$/m);
+  assert.match(unitText, /^CPUQuota=125%$/m);
+  assert.match(unitText, /^CPUQuotaPeriodSec=100ms$/m);
+  assert.match(unitText, /^TasksMax=128$/m);
+  assert.match(unitText, /^OOMPolicy=continue$/m);
+
+  const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-az-preflight-'));
+  try {
+    const jobsDir = path.join(tmpBase, 'jobs');
+    const stateDir = path.join(tmpBase, 'state');
+    const currentDir = path.join(tmpBase, 'current');
+    const nsjailPath = path.join(currentDir, 'bin', 'nsjail');
+    const cgRoot = path.join(tmpBase, 'cgroup');
+    const serviceSubtree = '/system.slice/onlinejudge-runner.service';
+    const serviceCgDir = path.join(cgRoot, 'system.slice', 'onlinejudge-runner.service');
+
+    await fs.mkdir(jobsDir, { recursive: true });
+    await fs.mkdir(stateDir, { recursive: true });
+    await fs.mkdir(path.dirname(nsjailPath), { recursive: true });
+    await fs.writeFile(nsjailPath, 'stub', { mode: 0o755 });
+    await fs.mkdir(serviceCgDir, { recursive: true });
+    await fs.writeFile(path.join(serviceCgDir, 'memory.max'), '469762048\n', 'utf8');
+
+    const okSocket = () => {
+      const srv = new EventEmitter();
+      srv.address = () => ({ address: '172.30.241.1', family: 'IPv4', port: 43123 });
+      srv.listen = () => {
+        queueMicrotask(() => srv.emit('listening'));
+        return srv;
+      };
+      srv.close = (cb) => queueMicrotask(() => cb?.());
+      return srv;
+    };
+
+    const okRes = await runRunnerStartupPreflight({
+      env: {
+        NODE_ENV: 'production',
+        RUNNER_HOST: '172.30.241.1',
+        PORT: '8080',
+        RUNNER_RESOURCE_PROFILE: 'azure-small',
+        RUNNER_MAX_CONCURRENT_JOBS: '1',
+        CGROUP_PROFILE: 'ec2',
+        EC2_CGROUP_SERVICE_PATH: serviceSubtree,
+        ONLINEJUDGE_BASE_DIR: currentDir,
+        JOBS_DIR: jobsDir,
+        RUNNER_STATE_DIR: stateDir,
+        NSJAIL_BIN: nsjailPath,
+      },
+      interfacesFn: () => ({}),
+      createServerFn: okSocket,
+      cgroupRoot: cgRoot,
+    });
+    assert.equal(okRes.resourceProfile, 'azure-small');
+
+    // Invalid concurrency under azure-small must reject preflight
+    await assert.rejects(
+      runRunnerStartupPreflight({
+        env: {
+          NODE_ENV: 'production',
+          RUNNER_HOST: '172.30.241.1',
+          PORT: '8080',
+          RUNNER_RESOURCE_PROFILE: 'azure-small',
+          RUNNER_MAX_CONCURRENT_JOBS: '2',
+          ONLINEJUDGE_BASE_DIR: currentDir,
+          JOBS_DIR: jobsDir,
+          RUNNER_STATE_DIR: stateDir,
+          NSJAIL_BIN: nsjailPath,
+        },
+        interfacesFn: () => ({}),
+        createServerFn: okSocket,
+        cgroupRoot: cgRoot,
+      }),
+      /azure-small profile requires RUNNER_MAX_CONCURRENT_JOBS=1/
+    );
+
+    // EnvironmentFile override to standard under 448M systemd memory.max must fail preflight
+    await assert.rejects(
+      runRunnerStartupPreflight({
+        env: {
+          NODE_ENV: 'production',
+          RUNNER_HOST: '172.30.241.1',
+          PORT: '8080',
+          RUNNER_RESOURCE_PROFILE: 'standard',
+          RUNNER_MAX_CONCURRENT_JOBS: '1',
+          CGROUP_PROFILE: 'ec2',
+          EC2_CGROUP_SERVICE_PATH: serviceSubtree,
+          ONLINEJUDGE_BASE_DIR: currentDir,
+          JOBS_DIR: jobsDir,
+          RUNNER_STATE_DIR: stateDir,
+          NSJAIL_BIN: nsjailPath,
+        },
+        interfacesFn: () => ({}),
+        createServerFn: okSocket,
+        cgroupRoot: cgRoot,
+      }),
+      /Conflicting configuration: RUNNER_RESOURCE_PROFILE=standard/
+    );
+  } finally {
+    await fs.rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('verifyRunnerStartupEnvironment fails closed when azure-small aggregate cgroup initialization fails', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-startup-azfail-'));
+  const cgRoot = path.join(tmpRoot, 'cgroup');
+  const serviceRel = '/system.slice/onlinejudge-runner.service';
+  const serviceDir = path.join(cgRoot, 'system.slice', 'onlinejudge-runner.service');
+  const mountsPath = path.join(tmpRoot, 'mounts');
+  const selfCgroupPath = path.join(tmpRoot, 'self_cgroup');
+
+  try {
+    await fs.mkdir(serviceDir, { recursive: true });
+    await fs.writeFile(path.join(serviceDir, 'cgroup.controllers'), 'cpu memory pids\n', 'utf8');
+    await fs.writeFile(path.join(serviceDir, 'cgroup.subtree_control'), '+cpu +memory +pids\n', 'utf8');
+    await fs.writeFile(path.join(serviceDir, 'cgroup.procs'), '', 'utf8');
+    await fs.writeFile(mountsPath, `cgroup2 ${cgRoot} cgroup2 rw,relatime 0 0\n`, 'utf8');
+    await fs.writeFile(selfCgroupPath, `0::${serviceRel}\n`, 'utf8');
+
+    // Missing service memory.max fails startup closed
+    const res = await verifyRunnerStartupEnvironment({
+      jobsRoot: path.join(tmpRoot, 'jobs'),
+      resourceProfile: 'azure-small',
+      cgroupOptions: {
+        profile: 'ec2',
+        cgroupRoot: cgRoot,
+        servicePath: serviceRel,
+        mountsPath,
+        selfCgroupPath,
+        disableCache: true,
+      },
+    });
+    assert.equal(res.verified, false);
+    assert.match(res.reason, /Missing required cgroup limit file/);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('verifyRunnerStartupEnvironment enforces cleanup-before-aggregate ordering and blocks on parent OOM', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-startup-order-'));
+  const jobsRoot = path.join(tmpRoot, 'jobs');
+  const serviceDir = path.join(tmpRoot, 'service');
+  const jobsParent = path.join(serviceDir, 'oj-jobs');
+
+  try {
+    await fs.mkdir(path.join(jobsRoot, 'job-old'), { recursive: true });
+    await fs.mkdir(path.join(jobsParent, 'job-old'), { recursive: true });
+
+    const callOrder = [];
+    const okRes = await verifyRunnerStartupEnvironment({
+      jobsRoot,
+      resourceProfile: 'azure-small',
+      stateOptions: { stateDir: path.join(tmpRoot, 'state') },
+      cgroupOptions: { profile: 'ec2', cgroupRoot: tmpRoot },
+      prepareJobsCgroupParent: async (opts) => {
+        callOrder.push(`prepare:${Boolean(opts.deferAggregateLimits)}`);
+        return { baseDir: serviceDir, jobsParent, daemonDir: path.join(serviceDir, 'oj-daemon') };
+      },
+      cleanupJobCgroup: async (childDir) => {
+        callOrder.push('cleanupCgroups');
+        await fs.rm(childDir, { recursive: true, force: true });
+      },
+      cleanupJobWorkspace: async (name) => {
+        callOrder.push('cleanupWorkspaces');
+        await fs.rm(path.join(jobsRoot, name), { recursive: true, force: true });
+      },
+      readPids: async () => {
+        callOrder.push('readPids');
+        return [];
+      },
+      initializeAggregateCgroupLimits: async () => {
+        callOrder.push('initAggregate');
+        return { memoryMax: 335544320, memorySwapMax: 0, pidsMax: 64 };
+      },
+      assertParentLocalOomClean: async () => {
+        callOrder.push('assertParentOom');
+        return { aggregateOomKilled: false, daemonOomKilled: false, serviceOomKilled: false };
+      },
+    });
+    assert.equal(okRes.reason, null);
+    assert.equal(okRes.verified, true);
+    assert.deepEqual(callOrder, [
+      'prepare:true',
+      'cleanupCgroups',
+      'cleanupWorkspaces',
+      'readPids',
+      'initAggregate',
+      'assertParentOom',
+    ]);
+
+    // Residual cgroup remaining skips aggregate initialization
+    await fs.mkdir(path.join(jobsParent, 'job-stuck'), { recursive: true });
+    let initCalledOnDirty = false;
+    const dirtyRes = await verifyRunnerStartupEnvironment({
+      jobsRoot,
+      resourceProfile: 'azure-small',
+      stateOptions: { stateDir: path.join(tmpRoot, 'state') },
+      cgroupOptions: { profile: 'ec2', cgroupRoot: tmpRoot },
+      prepareJobsCgroupParent: async () => ({ baseDir: serviceDir, jobsParent }),
+      cleanupJobCgroup: async () => {
+        // Leave job-stuck in place to simulate failed cgroup removal
+      },
+      cleanupJobWorkspace: async () => {},
+      initializeAggregateCgroupLimits: async () => {
+        initCalledOnDirty = true;
+        return {};
+      },
+    });
+    assert.equal(dirtyRes.verified, false);
+    assert.equal(initCalledOnDirty, false);
+    await fs.rm(path.join(jobsParent, 'job-stuck'), { recursive: true, force: true });
+
+    // Pre-existing parent OOM blocks startup verification
+    const oomRes = await verifyRunnerStartupEnvironment({
+      jobsRoot,
+      resourceProfile: 'azure-small',
+      stateOptions: { stateDir: path.join(tmpRoot, 'state-oom') },
+      cgroupOptions: { profile: 'ec2', cgroupRoot: tmpRoot },
+      prepareJobsCgroupParent: async () => ({ baseDir: serviceDir, jobsParent }),
+      cleanupJobCgroup: async () => {},
+      cleanupJobWorkspace: async () => {},
+      readPids: async () => [],
+      initializeAggregateCgroupLimits: async () => ({ memoryMax: 335544320, memorySwapMax: 0, pidsMax: 64 }),
+      assertParentLocalOomClean: async () => {
+        const err = new Error('Parent cgroup oom > 0');
+        err.code = 'AGGREGATE_CGROUP_OOM';
+        throw err;
+      },
+    });
+    assert.equal(oomRes.verified, false);
+    assert.match(oomRes.reason, /Parent cgroup oom > 0/);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('runRunnerStartupPreflight rejects azure-small with CGROUP_PROFILE=local and validates EC2_CGROUP_SERVICE_PATH', async () => {
+  const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-preflight-sec-'));
+  try {
+    const jobsDir = path.join(tmpBase, 'jobs');
+    const stateDir = path.join(tmpBase, 'state');
+    const currentDir = path.join(tmpBase, 'current');
+    const nsjailPath = path.join(currentDir, 'bin', 'nsjail');
+    await fs.mkdir(jobsDir, { recursive: true });
+    await fs.mkdir(stateDir, { recursive: true });
+    await fs.mkdir(path.dirname(nsjailPath), { recursive: true });
+    await fs.writeFile(nsjailPath, 'stub', { mode: 0o755 });
+
+    const okSocket = () => {
+      const srv = new EventEmitter();
+      srv.address = () => ({ address: '172.30.241.1', family: 'IPv4', port: 43123 });
+      srv.listen = () => {
+        queueMicrotask(() => srv.emit('listening'));
+        return srv;
+      };
+      srv.close = (cb) => queueMicrotask(() => cb?.());
+      return srv;
+    };
+
+    await assert.rejects(
+      runRunnerStartupPreflight({
+        env: {
+          NODE_ENV: 'production',
+          RUNNER_HOST: '172.30.241.1',
+          PORT: '8080',
+          RUNNER_RESOURCE_PROFILE: 'azure-small',
+          RUNNER_MAX_CONCURRENT_JOBS: '1',
+          CGROUP_PROFILE: 'local',
+          ONLINEJUDGE_BASE_DIR: currentDir,
+          JOBS_DIR: jobsDir,
+          RUNNER_STATE_DIR: stateDir,
+          NSJAIL_BIN: nsjailPath,
+        },
+        interfacesFn: () => ({}),
+        createServerFn: okSocket,
+      }),
+      /azure-small resource profile requires CGROUP_PROFILE=ec2/
+    );
+
+    await assert.rejects(
+      runRunnerStartupPreflight({
+        env: {
+          NODE_ENV: 'production',
+          RUNNER_HOST: '172.30.241.1',
+          PORT: '8080',
+          RUNNER_RESOURCE_PROFILE: 'azure-small',
+          RUNNER_MAX_CONCURRENT_JOBS: '1',
+          CGROUP_PROFILE: 'ec2',
+          EC2_CGROUP_SERVICE_PATH: '/system.slice/../../etc',
+          ONLINEJUDGE_BASE_DIR: currentDir,
+          JOBS_DIR: jobsDir,
+          RUNNER_STATE_DIR: stateDir,
+          NSJAIL_BIN: nsjailPath,
+        },
+        interfacesFn: () => ({}),
+        createServerFn: okSocket,
+      }),
+      /relative traversal segments/
+    );
+  } finally {
+    await fs.rm(tmpBase, { recursive: true, force: true });
+  }
+});

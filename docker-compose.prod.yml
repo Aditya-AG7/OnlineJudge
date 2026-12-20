@@ -43,6 +43,10 @@ services:
     init: true
     user: "1000:1000"
     stop_grace_period: 20s
+    mem_limit: 224m
+    memswap_limit: 224m
+    cpus: 0.75
+    pids_limit: 64
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m

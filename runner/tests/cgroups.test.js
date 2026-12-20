@@ -566,3 +566,390 @@ test('verifyJobCgroupsRemoved detects hashed phase cgroup identifiers for 64-cha
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('prepareJobsCgroupParent initializes and verifies azure-small aggregate and service-parent limits', async () => {
+  resetLatchedBaseCgroups();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-cg-azsmall-'));
+  const cgRoot = path.join(tmpDir, 'cgroup');
+  const serviceRel = '/system.slice/onlinejudge-runner.service';
+  const serviceDir = path.join(cgRoot, 'system.slice', 'onlinejudge-runner.service');
+  const jobsParent = path.join(serviceDir, 'oj-jobs');
+  const mountsFile = path.join(tmpDir, 'mounts');
+  const selfCgFile = path.join(tmpDir, 'self_cgroup');
+
+  try {
+    await createMockCgroupDir(serviceDir, { controllers: 'cpu memory pids', subtree: '+cpu +memory +pids' });
+    await fs.writeFile(path.join(serviceDir, 'memory.max'), '469762048\n', 'utf8');
+    await fs.writeFile(path.join(serviceDir, 'memory.high'), '402653184\n', 'utf8');
+    await fs.writeFile(path.join(serviceDir, 'memory.swap.max'), '0\n', 'utf8');
+    await fs.writeFile(path.join(serviceDir, 'pids.max'), '128\n', 'utf8');
+    await fs.writeFile(path.join(serviceDir, 'cpu.max'), '125000 100000\n', 'utf8');
+
+    await createMockCgroupDir(jobsParent, { controllers: 'cpu memory pids' });
+    await fs.writeFile(path.join(jobsParent, 'memory.max'), 'max\n', 'utf8');
+    await fs.writeFile(path.join(jobsParent, 'memory.swap.max'), 'max\n', 'utf8');
+    await fs.writeFile(path.join(jobsParent, 'pids.max'), 'max\n', 'utf8');
+
+    await fs.writeFile(mountsFile, `cgroup2 ${cgRoot} cgroup2 rw,relatime 0 0\n`, 'utf8');
+    await fs.writeFile(selfCgFile, `0::${serviceRel}\n`, 'utf8');
+
+    const res = await prepareJobsCgroupParent({
+      profile: 'ec2',
+      resourceProfile: 'azure-small',
+      initializeAggregate: true,
+      cgroupRoot: cgRoot,
+      servicePath: serviceRel,
+      mountsPath: mountsFile,
+      selfCgroupPath: selfCgFile,
+      disableCache: true,
+    });
+
+    assert.equal(res.resourceProfile, 'azure-small');
+    assert.equal((await fs.readFile(path.join(jobsParent, 'memory.max'), 'utf8')).trim(), '335544320');
+    assert.equal((await fs.readFile(path.join(jobsParent, 'memory.swap.max'), 'utf8')).trim(), '0');
+    assert.equal((await fs.readFile(path.join(jobsParent, 'pids.max'), 'utf8')).trim(), '64');
+  } finally {
+    resetLatchedBaseCgroups();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('createJobCgroup verifies azure-small aggregate limits without rewriting them on repeated phase preparation', async () => {
+  resetLatchedBaseCgroups();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-cg-az-norewrite-'));
+  const cgRoot = path.join(tmpDir, 'cgroup');
+  const serviceRel = '/system.slice/onlinejudge-runner.service';
+  const serviceDir = path.join(cgRoot, 'system.slice', 'onlinejudge-runner.service');
+  const jobsParent = path.join(serviceDir, 'oj-jobs');
+  const mountsFile = path.join(tmpDir, 'mounts');
+  const selfCgFile = path.join(tmpDir, 'self_cgroup');
+  const memMaxFile = path.join(jobsParent, 'memory.max');
+
+  try {
+    await createMockCgroupDir(serviceDir, { controllers: 'cpu memory pids', subtree: '+cpu +memory +pids' });
+    await fs.writeFile(path.join(serviceDir, 'memory.max'), '469762048\n', 'utf8');
+    await fs.writeFile(path.join(serviceDir, 'memory.high'), '402653184\n', 'utf8');
+    await fs.writeFile(path.join(serviceDir, 'memory.swap.max'), '0\n', 'utf8');
+    await fs.writeFile(path.join(serviceDir, 'pids.max'), '128\n', 'utf8');
+    await fs.writeFile(path.join(serviceDir, 'cpu.max'), '125000 100000\n', 'utf8');
+
+    await createMockCgroupDir(jobsParent, { controllers: 'cpu memory pids' });
+    await fs.writeFile(memMaxFile, '335544320\n', 'utf8');
+    await fs.writeFile(path.join(jobsParent, 'memory.swap.max'), '0\n', 'utf8');
+    await fs.writeFile(path.join(jobsParent, 'pids.max'), '64\n', 'utf8');
+
+    // Confirm createJobCgroup does NOT invoke writeLimitFn during phase creation
+    await createMockCgroupDir(path.join(jobsParent, 'job-az-1'), { controllers: 'cpu memory pids' });
+    await fs.writeFile(mountsFile, `cgroup2 ${cgRoot} cgroup2 rw,relatime 0 0\n`, 'utf8');
+    await fs.writeFile(selfCgFile, `0::${serviceRel}\n`, 'utf8');
+
+    const created = await createJobCgroup('job-az-1', {
+      profile: 'ec2',
+      resourceProfile: 'azure-small',
+      cgroupRoot: cgRoot,
+      servicePath: serviceRel,
+      mountsPath: mountsFile,
+      selfCgroupPath: selfCgFile,
+      disableCache: true,
+      writeLimitFn: async () => {
+        throw new Error('MUST_NOT_REWRITE');
+      },
+    });
+    assert.equal(created.resourceProfile, 'azure-small');
+
+    // Writing during initializeAggregate=true must fail closed with CGROUP_LIMIT_WRITE_FAILED on EACCES / EPERM
+    for (const errCode of ['EACCES', 'EPERM']) {
+      await assert.rejects(
+        prepareJobsCgroupParent({
+          profile: 'ec2',
+          resourceProfile: 'azure-small',
+          initializeAggregate: true,
+          cgroupRoot: cgRoot,
+          servicePath: serviceRel,
+          mountsPath: mountsFile,
+          selfCgroupPath: selfCgFile,
+          disableCache: true,
+          writeLimitFn: async () => {
+            const err = new Error(`simulated ${errCode}`);
+            err.code = errCode;
+            throw err;
+          },
+        }),
+        (err) => err instanceof CgroupError && err.code === 'CGROUP_LIMIT_WRITE_FAILED'
+      );
+    }
+  } finally {
+    resetLatchedBaseCgroups();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('prepareJobsCgroupParent fails closed on missing, malformed, or mismatched azure-small limits', async () => {
+  resetLatchedBaseCgroups();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-cg-az-bad-'));
+  const cgRoot = path.join(tmpDir, 'cgroup');
+  const serviceRel = '/system.slice/onlinejudge-runner.service';
+  const serviceDir = path.join(cgRoot, 'system.slice', 'onlinejudge-runner.service');
+  const jobsParent = path.join(serviceDir, 'oj-jobs');
+  const mountsFile = path.join(tmpDir, 'mounts');
+  const selfCgFile = path.join(tmpDir, 'self_cgroup');
+  const opts = {
+    profile: 'ec2',
+    resourceProfile: 'azure-small',
+    cgroupRoot: cgRoot,
+    servicePath: serviceRel,
+    mountsPath: mountsFile,
+    selfCgroupPath: selfCgFile,
+    disableCache: true,
+  };
+
+  try {
+    await createMockCgroupDir(serviceDir, { controllers: 'cpu memory pids', subtree: '+cpu +memory +pids' });
+    await fs.writeFile(path.join(serviceDir, 'memory.max'), '469762048\n', 'utf8');
+    await fs.writeFile(path.join(serviceDir, 'memory.high'), '402653184\n', 'utf8');
+    await fs.writeFile(path.join(serviceDir, 'memory.swap.max'), '0\n', 'utf8');
+    await fs.writeFile(path.join(serviceDir, 'pids.max'), '128\n', 'utf8');
+    await fs.writeFile(path.join(serviceDir, 'cpu.max'), '125000 100000\n', 'utf8');
+    await createMockCgroupDir(jobsParent, { controllers: 'cpu memory pids' });
+    await fs.writeFile(mountsFile, `cgroup2 ${cgRoot} cgroup2 rw,relatime 0 0\n`, 'utf8');
+    await fs.writeFile(selfCgFile, `0::${serviceRel}\n`, 'utf8');
+
+    // Missing aggregate limit file
+    await assert.rejects(
+      prepareJobsCgroupParent(opts),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_LIMIT_FILE_MISSING'
+    );
+
+    // Malformed aggregate limit value
+    await fs.writeFile(path.join(jobsParent, 'memory.max'), 'invalid-bytes\n', 'utf8');
+    await fs.writeFile(path.join(jobsParent, 'memory.swap.max'), '0\n', 'utf8');
+    await fs.writeFile(path.join(jobsParent, 'pids.max'), '64\n', 'utf8');
+    await assert.rejects(
+      prepareJobsCgroupParent(opts),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_LIMIT_MALFORMED'
+    );
+
+    // Unexpected aggregate limit readback
+    await fs.writeFile(path.join(jobsParent, 'memory.max'), '536870912\n', 'utf8');
+    await assert.rejects(
+      prepareJobsCgroupParent(opts),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_LIMIT_VERIFY_FAILED'
+    );
+
+    // Mismatched service-parent cpu.max
+    await fs.writeFile(path.join(jobsParent, 'memory.max'), '335544320\n', 'utf8');
+    await fs.writeFile(path.join(serviceDir, 'cpu.max'), 'max 100000\n', 'utf8');
+    await assert.rejects(
+      prepareJobsCgroupParent(opts),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_SERVICE_LIMITS_MISMATCH'
+    );
+  } finally {
+    resetLatchedBaseCgroups();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('prepareJobsCgroupParent does not write azure-small limits under standard profile and rejects standard under smaller systemd memory.max', async () => {
+  resetLatchedBaseCgroups();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-cg-std-'));
+  const cgRoot = path.join(tmpDir, 'cgroup');
+  const serviceRel = '/system.slice/onlinejudge-runner.service';
+  const serviceDir = path.join(cgRoot, 'system.slice', 'onlinejudge-runner.service');
+  const jobsParent = path.join(serviceDir, 'oj-jobs');
+  const mountsFile = path.join(tmpDir, 'mounts');
+  const selfCgFile = path.join(tmpDir, 'self_cgroup');
+
+  try {
+    await createMockCgroupDir(serviceDir, { controllers: 'cpu memory pids', subtree: '+cpu +memory +pids' });
+    await createMockCgroupDir(jobsParent, { controllers: 'cpu memory pids' });
+    await fs.writeFile(mountsFile, `cgroup2 ${cgRoot} cgroup2 rw,relatime 0 0\n`, 'utf8');
+    await fs.writeFile(selfCgFile, `0::${serviceRel}\n`, 'utf8');
+
+    // Standard profile works without writing azure-small aggregate limits
+    const stdRes = await prepareJobsCgroupParent({
+      profile: 'ec2',
+      resourceProfile: 'standard',
+      initializeAggregate: true,
+      cgroupRoot: cgRoot,
+      servicePath: serviceRel,
+      mountsPath: mountsFile,
+      selfCgroupPath: selfCgFile,
+      disableCache: true,
+    });
+    assert.equal(stdRes.resourceProfile, 'standard');
+    await assert.rejects(fs.access(path.join(jobsParent, 'memory.max')), { code: 'ENOENT' });
+
+    // Conflicting smaller systemd memory.max (448M) must reject standard profile
+    await fs.writeFile(path.join(serviceDir, 'memory.max'), '469762048\n', 'utf8');
+    await assert.rejects(
+      prepareJobsCgroupParent({
+        profile: 'ec2',
+        resourceProfile: 'standard',
+        cgroupRoot: cgRoot,
+        servicePath: serviceRel,
+        mountsPath: mountsFile,
+        selfCgroupPath: selfCgFile,
+        disableCache: true,
+      }),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_PROFILE_CONFLICT'
+    );
+  } finally {
+    resetLatchedBaseCgroups();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('checkParentLocalOom ignores hierarchical descendant memory.events and detects aggregate/daemon local OOM', async () => {
+  const { checkParentLocalOom } = require('../src/cgroups');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-cg-localoom-'));
+  const baseDir = path.join(tmpDir, 'service');
+  const jobsParent = path.join(baseDir, 'oj-jobs');
+  const daemonDir = path.join(baseDir, 'oj-daemon');
+
+  try {
+    await fs.mkdir(jobsParent, { recursive: true });
+    await fs.mkdir(daemonDir, { recursive: true });
+
+    // Hierarchical parent memory.events has oom=1 from descendant, but memory.events.local has 0 -> no parent OOM
+    await fs.writeFile(path.join(jobsParent, 'memory.events'), 'oom 1\noom_kill 1\n', 'utf8');
+    await fs.writeFile(path.join(jobsParent, 'memory.events.local'), 'oom 0\noom_kill 0\n', 'utf8');
+    await fs.writeFile(path.join(daemonDir, 'memory.events.local'), 'oom 0\noom_kill 0\n', 'utf8');
+
+    const childOnly = await checkParentLocalOom({ baseDir, jobsParent });
+    assert.equal(childOnly.aggregateOomKilled, false);
+    assert.equal(childOnly.daemonOomKilled, false);
+
+    // Aggregate-local OOM
+    await fs.writeFile(path.join(jobsParent, 'memory.events.local'), 'oom 1\noom_kill 1\n', 'utf8');
+    const aggOom = await checkParentLocalOom({ baseDir, jobsParent });
+    assert.equal(aggOom.aggregateOomKilled, true);
+    assert.equal(aggOom.daemonOomKilled, false);
+
+    // Daemon-local OOM
+    await fs.writeFile(path.join(jobsParent, 'memory.events.local'), 'oom 0\noom_kill 0\n', 'utf8');
+    await fs.writeFile(path.join(daemonDir, 'memory.events.local'), 'oom 1\noom_kill 1\n', 'utf8');
+    const daemonOom = await checkParentLocalOom({ baseDir, jobsParent });
+    assert.equal(daemonOom.aggregateOomKilled, false);
+    assert.equal(daemonOom.daemonOomKilled, true);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('readLocalMemoryEvents and checkParentLocalOom enforce strict required telemetry under azure-small', async () => {
+  const { readLocalMemoryEvents, checkParentLocalOom } = require('../src/cgroups');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-cg-req-telemetry-'));
+  const baseDir = path.join(tmpDir, 'service');
+  const jobsParent = path.join(baseDir, 'oj-jobs');
+  const daemonDir = path.join(baseDir, 'oj-daemon');
+
+  try {
+    await fs.mkdir(jobsParent, { recursive: true });
+    await fs.mkdir(daemonDir, { recursive: true });
+
+    // Optional mode returns absent/null result when absent
+    assert.deepEqual(await readLocalMemoryEvents(jobsParent, { required: false }), {
+      present: false,
+      oomDetected: null,
+      events: null,
+    });
+
+    // Missing aggregate memory.events.local -> CGROUP_PARENT_TELEMETRY_MISSING
+    await fs.writeFile(path.join(baseDir, 'memory.events.local'), 'oom 0\noom_kill 0\n', 'utf8');
+    await fs.writeFile(path.join(daemonDir, 'memory.events.local'), 'oom 0\noom_kill 0\n', 'utf8');
+    await assert.rejects(
+      checkParentLocalOom({ baseDir, jobsParent, checkBase: true, required: true }),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_PARENT_TELEMETRY_MISSING'
+    );
+
+    // Missing daemon memory.events.local -> CGROUP_PARENT_TELEMETRY_MISSING
+    await fs.writeFile(path.join(jobsParent, 'memory.events.local'), 'oom 0\noom_kill 0\n', 'utf8');
+    await fs.rm(path.join(daemonDir, 'memory.events.local'));
+    await assert.rejects(
+      checkParentLocalOom({ baseDir, jobsParent, checkBase: true, required: true }),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_PARENT_TELEMETRY_MISSING'
+    );
+
+    // Missing service memory.events.local -> CGROUP_PARENT_TELEMETRY_MISSING
+    await fs.writeFile(path.join(daemonDir, 'memory.events.local'), 'oom 0\noom_kill 0\n', 'utf8');
+    await fs.rm(path.join(baseDir, 'memory.events.local'));
+    await assert.rejects(
+      checkParentLocalOom({ baseDir, jobsParent, checkBase: true, required: true }),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_PARENT_TELEMETRY_MISSING'
+    );
+
+    // Unreadable EACCES -> CGROUP_PARENT_TELEMETRY_UNREADABLE
+    await assert.rejects(
+      readLocalMemoryEvents(jobsParent, {
+        required: true,
+        readFileFn: async () => {
+          const err = new Error('permission denied');
+          err.code = 'EACCES';
+          throw err;
+        },
+      }),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_PARENT_TELEMETRY_UNREADABLE'
+    );
+
+    // Malformed / empty / missing required keys / duplicate keys -> CGROUP_PARENT_TELEMETRY_MALFORMED
+    for (const badContent of ['', 'oom 0\n', 'oom_kill 0\n', 'oom abc\noom_kill 0\n', 'oom 0\noom 1\noom_kill 0\n']) {
+      await fs.writeFile(path.join(baseDir, 'memory.events.local'), badContent, 'utf8');
+      await assert.rejects(
+        checkParentLocalOom({ baseDir, jobsParent, checkBase: true, required: true }),
+        (err) => err instanceof CgroupError && err.code === 'CGROUP_PARENT_TELEMETRY_MALFORMED'
+      );
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('assertParentLocalOomClean detects nonzero oom with oom_kill=0 across service, aggregate, and daemon', async () => {
+  const { assertParentLocalOomClean } = require('../src/cgroups');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-cg-assert-oom-'));
+  const baseDir = path.join(tmpDir, 'service');
+  const jobsParent = path.join(baseDir, 'oj-jobs');
+  const daemonDir = path.join(baseDir, 'oj-daemon');
+
+  try {
+    await fs.mkdir(jobsParent, { recursive: true });
+    await fs.mkdir(daemonDir, { recursive: true });
+    await fs.writeFile(path.join(baseDir, 'memory.events.local'), 'oom 0\noom_kill 0\n', 'utf8');
+    await fs.writeFile(path.join(jobsParent, 'memory.events.local'), 'oom 0\noom_kill 0\n', 'utf8');
+    await fs.writeFile(path.join(daemonDir, 'memory.events.local'), 'oom 0\noom_kill 0\n', 'utf8');
+
+    const clean = await assertParentLocalOomClean({ baseDir, jobsParent, checkBase: true });
+    assert.equal(clean.aggregateOomKilled, false);
+    assert.equal(clean.daemonOomKilled, false);
+    assert.equal(clean.serviceOomKilled, false);
+
+    // Aggregate oom=1, oom_kill=0 must fail closed
+    await fs.writeFile(path.join(jobsParent, 'memory.events.local'), 'oom 1\noom_kill 0\n', 'utf8');
+    await assert.rejects(
+      assertParentLocalOomClean({ baseDir, jobsParent, checkBase: true }),
+      (err) => err instanceof CgroupError && err.code === 'AGGREGATE_CGROUP_OOM'
+    );
+
+    // Service oom=1, oom_kill=0 must fail closed
+    await fs.writeFile(path.join(jobsParent, 'memory.events.local'), 'oom 0\noom_kill 0\n', 'utf8');
+    await fs.writeFile(path.join(baseDir, 'memory.events.local'), 'oom 1\noom_kill 0\n', 'utf8');
+    await assert.rejects(
+      assertParentLocalOomClean({ baseDir, jobsParent, checkBase: true }),
+      (err) => err instanceof CgroupError && err.code === 'DAEMON_CGROUP_OOM'
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('prepareJobsCgroupParent rejects CGROUP_PROFILE=local when resourceProfile is azure-small', async () => {
+  resetLatchedBaseCgroups();
+  await assert.rejects(
+    prepareJobsCgroupParent({
+      profile: 'local',
+      resourceProfile: 'azure-small',
+      disableCache: true,
+    }),
+    (err) => err instanceof CgroupError && err.code === 'CGROUP_AZURE_SMALL_REQUIRES_EC2'
+  );
+});

@@ -95,3 +95,26 @@ test('validateEvaluateRequest enforces test case rules, empty allowed, duplicate
     (e) => e instanceof RequestValidationError && e.statusCode === 413
   );
 });
+
+test('parseAndClampLimits clamps public Java requests to 288 MiB under azure-small while retaining lower Python limits', () => {
+  const javaClamped = parseAndClampLimits(
+    'java',
+    { memory_limit_kb: 524288 },
+    { resourceProfile: 'azure-small' }
+  );
+  assert.equal(javaClamped.memoryBytes, 301989888);
+
+  const pythonLower = parseAndClampLimits(
+    'python',
+    { memory_limit_kb: 65536 },
+    { resourceProfile: 'azure-small' }
+  );
+  assert.equal(pythonLower.memoryBytes, 67108864);
+
+  const javaStandard = parseAndClampLimits(
+    'java',
+    { memory_limit_kb: 524288 },
+    { resourceProfile: 'standard' }
+  );
+  assert.equal(javaStandard.memoryBytes, 536870912);
+});

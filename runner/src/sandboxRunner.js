@@ -1,6 +1,8 @@
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 const {
+  RESOURCE_PROFILES,
+  resolveResourceProfile,
   getExecutionLimits,
   getCompileLimits,
   validateLimits,
@@ -11,6 +13,8 @@ const {
   killCgroupProcesses,
   cleanupJobCgroup,
   readCgroupTelemetry,
+  checkParentLocalOom,
+  assertParentLocalOomClean,
 } = require('./cgroups');
 const { resolveSeccompPolicySync } = require('./seccomp');
 
@@ -417,6 +421,7 @@ async function runSandboxedJob({
   maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
   abortSignal = null,
   limitsOverride = {},
+  resourceProfile,
   cgroupOptions = {},
   seccompPolicyPath,
   seccompPolicyDir,
@@ -425,10 +430,12 @@ async function runSandboxedJob({
   quiet = true,
   extraEnv = {},
 }) {
+  const effectiveProfile = resolveResourceProfile(resourceProfile);
+  const isAzureSmall = effectiveProfile === RESOURCE_PROFILES.AZURE_SMALL;
   const limits =
     phase === 'compile'
-      ? getCompileLimits(limitsOverride)
-      : getExecutionLimits(language, limitsOverride);
+      ? getCompileLimits(limitsOverride, { resourceProfile: effectiveProfile })
+      : getExecutionLimits(language, limitsOverride, { resourceProfile: effectiveProfile });
 
   // Fail closed before creating cgroups if required seccomp policy is missing or invalid
   const resolvedSeccompPolicy = resolveSeccompPolicySync({
@@ -438,9 +445,22 @@ async function runSandboxedJob({
     overridePath: seccompPolicyPath,
   });
 
-  const { jobCgroupDir } = await createJobCgroup(jobId, cgroupOptions);
+  const { profile, baseDir, jobsParent, jobCgroupDir } = await createJobCgroup(jobId, {
+    ...cgroupOptions,
+    resourceProfile: effectiveProfile,
+  });
 
   try {
+    // Pre-phase parent telemetry & OOM check for azure-small before spawning nsjail
+    if (isAzureSmall) {
+      await assertParentLocalOomClean({
+        baseDir,
+        jobsParent,
+        daemonSubdir: profile.daemonSubdir,
+        checkBase: true,
+      });
+    }
+
     const args = buildNsjailArgs({
       language,
       phase,
@@ -467,9 +487,46 @@ async function runSandboxedJob({
     });
 
     const cgroupTelemetry = await readCgroupTelemetry(jobCgroupDir);
+    let aggregateOomKilled = null;
+    let daemonOomKilled = null;
+
+    if (isAzureSmall) {
+      // Required parent telemetry: propagate CGROUP_PARENT_TELEMETRY_* errors directly
+      const parentLocal = await checkParentLocalOom({
+        baseDir,
+        jobsParent,
+        daemonSubdir: profile.daemonSubdir,
+        checkBase: true,
+        required: true,
+      });
+      aggregateOomKilled = parentLocal.aggregateOomKilled;
+      daemonOomKilled = Boolean(parentLocal.daemonOomKilled || parentLocal.serviceOomKilled);
+    } else {
+      try {
+        const parentLocal = await checkParentLocalOom({
+          baseDir,
+          jobsParent,
+          daemonSubdir: profile.daemonSubdir,
+          checkBase: Boolean(profile.requireDelegatedSubtree),
+          required: false,
+        });
+        aggregateOomKilled = parentLocal.aggregateOomKilled;
+        daemonOomKilled = parentLocal.daemonOomKilled;
+      } catch (parentErr) {
+        cgroupTelemetry.telemetryFailed = true;
+        cgroupTelemetry.telemetryErrors.push(
+          `parent memory.events.local inspection failed: ${parentErr?.message || parentErr}`
+        );
+      }
+    }
+
     return {
       ...result,
-      cgroupTelemetry,
+      cgroupTelemetry: {
+        ...cgroupTelemetry,
+        aggregateOomKilled,
+        daemonOomKilled,
+      },
     };
   } finally {
     await cleanupJobCgroup(jobCgroupDir);

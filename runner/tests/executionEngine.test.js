@@ -547,3 +547,185 @@ test('executeJob unconditionally verifies cgroup removal before workspace cleanu
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('executeJob propagates azure-small Java commands and profile ceilings and rejects excessive overrides', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-engine-azsmall-'));
+  const observedCalls = [];
+
+  try {
+    const res = await executeJob(
+      {
+        jobId: 'engine-az-java-1',
+        language: 'java',
+        sourceCode: 'public class Main { public static void main(String[] a) {} }',
+        testCases: [{ id: 't0', stdin: '' }],
+        resourceProfile: 'azure-small',
+        workspaceOptions: { jobsRoot: tmpRoot },
+      },
+      {
+        runSandboxedJob: async (opts) => {
+          observedCalls.push({ phase: opts.phase, command: opts.command, resourceProfile: opts.resourceProfile });
+          if (opts.phase === 'compile') {
+            await fs.writeFile(path.join(opts.buildDir, 'Main.class'), 'cls', 'utf8');
+          }
+          return {
+            exitCode: 0,
+            signal: null,
+            stdout: '',
+            stderr: '',
+            outputBytes: 0,
+            outputLimitExceeded: false,
+            timedOut: false,
+            durationMs: 5,
+            cgroupTelemetry: { oomKilled: false, pidsLimitHit: false, telemetryFailed: false, memoryPeakBytes: 1024 },
+          };
+        },
+      }
+    );
+
+    assert.equal(res.status, RESULT_STATUS.SUCCESS);
+    assert.equal(observedCalls.length, 2);
+    assert.equal(observedCalls[0].resourceProfile, 'azure-small');
+    assert.ok(observedCalls[0].command.includes('-J-Xmx192m'));
+    assert.ok(observedCalls[0].command.includes('-J-XX:ActiveProcessorCount=1'));
+    assert.equal(observedCalls[1].resourceProfile, 'azure-small');
+    assert.ok(observedCalls[1].command.includes('-Xmx192m'));
+    assert.ok(observedCalls[1].command.includes('-XX:ActiveProcessorCount=1'));
+
+    // Excessive internal override rejected before running sandbox
+    await assert.rejects(
+      executeJob(
+        {
+          jobId: 'engine-az-excessive',
+          language: 'java',
+          sourceCode: 'class Main {}',
+          testCases: [{ id: 't0', stdin: '' }],
+          resourceProfile: 'azure-small',
+          executionLimitsOverride: { memoryBytes: 536870912 },
+          workspaceOptions: { jobsRoot: tmpRoot },
+        },
+        {
+          runSandboxedJob: async () => {
+            throw new Error('Must not invoke sandbox on excessive override');
+          },
+        }
+      ),
+      /exceeds azure-small ceiling/
+    );
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('classifyCompileResult and classifyExecutionResult distinguish sandbox-local OOM from aggregate-local and daemon-local OOM', () => {
+  const localOom = classifyExecutionResult({
+    exitCode: 137,
+    signal: null,
+    stderr: '',
+    timedOut: false,
+    outputLimitExceeded: false,
+    cgroupTelemetry: { oomKilled: true, aggregateOomKilled: false, daemonOomKilled: false },
+  });
+  assert.equal(localOom.status, RESULT_STATUS.MEMORY_LIMIT_EXCEEDED);
+
+  const aggExecOom = classifyExecutionResult({
+    exitCode: 137,
+    signal: null,
+    stderr: '',
+    timedOut: false,
+    outputLimitExceeded: false,
+    cgroupTelemetry: { oomKilled: true, aggregateOomKilled: true, daemonOomKilled: false },
+  });
+  assert.equal(aggExecOom.status, RESULT_STATUS.INTERNAL_ERROR);
+  assert.equal(aggExecOom.error.code, 'AGGREGATE_CGROUP_OOM');
+
+  const daemonCompileOom = classifyCompileResult({
+    exitCode: 0,
+    signal: null,
+    stderr: '',
+    timedOut: false,
+    outputLimitExceeded: false,
+    cgroupTelemetry: { oomKilled: false, aggregateOomKilled: false, daemonOomKilled: true },
+  });
+  assert.equal(daemonCompileOom.status, RESULT_STATUS.INTERNAL_ERROR);
+  assert.equal(daemonCompileOom.error.code, 'DAEMON_CGROUP_OOM');
+});
+
+test('executeJob halts remaining test cases on parent telemetry failure and preserves both error and cleanupError', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-eng-ptel-'));
+  let sandboxCalls = 0;
+
+  try {
+    const res = await executeJob(
+      {
+        jobId: 'eng-ptel-1',
+        language: 'python',
+        sourceCode: 'print(1)',
+        testCases: [
+          { id: 't0', stdin: '' },
+          { id: 't1', stdin: '' },
+        ],
+        resourceProfile: 'azure-small',
+        workspaceOptions: { jobsRoot: tmpRoot },
+      },
+      {
+        runSandboxedJob: async () => {
+          sandboxCalls += 1;
+          const err = new Error('Required parent memory.events.local is missing');
+          err.code = 'CGROUP_PARENT_TELEMETRY_MISSING';
+          throw err;
+        },
+        verifyJobCgroupsClean: async () => {
+          const err = new Error('Residual job cgroup remains');
+          err.code = 'CGROUP_CLEANUP_INCOMPLETE';
+          throw err;
+        },
+      }
+    );
+
+    assert.equal(sandboxCalls, 1);
+    assert.equal(res.status, RESULT_STATUS.INTERNAL_ERROR);
+    assert.equal(res.resourceLimitFailed, true);
+    assert.equal(res.cleanupFailed, true);
+    assert.equal(res.error.code, 'CGROUP_PARENT_TELEMETRY_MISSING');
+    assert.equal(res.cleanupError.code, 'CGROUP_CLEANUP_INCOMPLETE');
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('classifyExecutionResult prioritizes parent-local OOM over MemoryLimitExceeded, timeout, and success', () => {
+  for (const scenario of [
+    { exitCode: 137, timedOut: false, oomKilled: true },
+    { exitCode: null, timedOut: true, oomKilled: false },
+    { exitCode: 0, timedOut: false, oomKilled: false },
+  ]) {
+    const aggRes = classifyExecutionResult({
+      ...scenario,
+      signal: null,
+      stderr: '',
+      outputLimitExceeded: false,
+      cgroupTelemetry: {
+        oomKilled: scenario.oomKilled,
+        aggregateOomKilled: true,
+        daemonOomKilled: false,
+      },
+    });
+    assert.equal(aggRes.status, RESULT_STATUS.INTERNAL_ERROR);
+    assert.equal(aggRes.error.code, 'AGGREGATE_CGROUP_OOM');
+
+    const daemonRes = classifyExecutionResult({
+      ...scenario,
+      signal: null,
+      stderr: '',
+      outputLimitExceeded: false,
+      cgroupTelemetry: {
+        oomKilled: scenario.oomKilled,
+        aggregateOomKilled: false,
+        daemonOomKilled: true,
+      },
+    });
+    assert.equal(daemonRes.status, RESULT_STATUS.INTERNAL_ERROR);
+    assert.equal(daemonRes.error.code, 'DAEMON_CGROUP_OOM');
+  }
+});
