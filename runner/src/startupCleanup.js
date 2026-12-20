@@ -1,18 +1,22 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { prepareJobsCgroupParent, cleanupJobCgroup } = require('./cgroups');
-const { DEFAULT_JOBS_DIR } = require('./workspace');
+const { DEFAULT_JOBS_DIR, cleanupJobWorkspace } = require('./workspace');
 const {
   readCleanupFailureState,
   persistCleanupFailureState,
 } = require('./cleanupState');
 
 async function persistStartupFailureIfEnabled(reason, options) {
-  if (!options.persistOnFailure && !options.stateOptions) {
+  const persistenceEnabled =
+    options.persistOnFailure !== false &&
+    Boolean(options.persistOnFailure || options.stateOptions);
+  if (!persistenceEnabled) {
     return { persisted: false, writeError: null };
   }
+  const persistStateFn = options.persistCleanupFailureState || persistCleanupFailureState;
   try {
-    await persistCleanupFailureState(
+    await persistStateFn(
       {
         reason,
         source: 'startup',
@@ -34,6 +38,9 @@ async function verifyRunnerStartupEnvironment(options = {}) {
   const cgroupOptions = options.cgroupOptions || null;
   const stateOptions = options.stateOptions || {};
   const hasMockCgroupOptions = Boolean(cgroupOptions && Object.keys(cgroupOptions).length > 0);
+  const prepareParentFn = options.prepareJobsCgroupParent || prepareJobsCgroupParent;
+  const cleanupCgroupFn = options.cleanupJobCgroup || cleanupJobCgroup;
+  const cleanupWorkspaceFn = options.cleanupJobWorkspace || cleanupJobWorkspace;
 
   // Fail closed first if unresolved cleanup-failure state exists on disk (or is corrupted/unreadable).
   // An ordinary service restart must never silently wipe prior unresolved failure state.
@@ -63,28 +70,31 @@ async function verifyRunnerStartupEnvironment(options = {}) {
 
   let cleanedCgroups = 0;
   let cleanedWorkspaces = 0;
+  let cleanupAttempted = false;
 
   try {
-    const { jobsParent } = await prepareJobsCgroupParent(cgroupOptions || {});
+    const { jobsParent } = await prepareParentFn(cgroupOptions || {});
     const cgroupEntries = await fs.readdir(jobsParent, { withFileTypes: true });
     for (const entry of cgroupEntries) {
       if (!entry.isDirectory()) continue;
       const childDir = path.join(jobsParent, entry.name);
-      await cleanupJobCgroup(childDir, cgroupOptions || {});
+      cleanupAttempted = true;
+      await cleanupCgroupFn(childDir, cgroupOptions || {});
       cleanedCgroups += 1;
     }
 
     const remainingCgroups = await fs.readdir(jobsParent, { withFileTypes: true });
     if (remainingCgroups.some((e) => e.isDirectory())) {
       const reason = 'Residual job cgroup directories remain after startup cleanup';
-      await persistStartupFailureIfEnabled(reason, options);
+      const persistRes = await persistStartupFailureIfEnabled(reason, options);
       return {
         verified: false,
         cleanupFailed: true,
-        persistentCleanupFailed: Boolean(options.persistOnFailure || options.stateOptions),
+        persistentCleanupFailed: Boolean(persistRes.persisted),
+        stateWriteError: persistRes.writeError,
         cleanedCgroups,
         cleanedWorkspaces,
-        reason,
+        reason: persistRes.writeError ? `${reason} (state write failed: ${persistRes.writeError})` : reason,
       };
     }
 
@@ -99,7 +109,15 @@ async function verifyRunnerStartupEnvironment(options = {}) {
 
     for (const entry of workspaceEntries) {
       if (!entry.name.startsWith('job-')) continue;
-      await fs.rm(path.join(jobsRoot, entry.name), { recursive: true, force: true });
+      cleanupAttempted = true;
+      await cleanupWorkspaceFn(entry.name, {
+        jobsRoot,
+        confirmJobTerminated: true,
+        verifyJobCgroupsClean: async () => {
+          const postCgroups = await fs.readdir(jobsParent, { withFileTypes: true });
+          return !postCgroups.some((e) => e.isDirectory());
+        },
+      });
       cleanedWorkspaces += 1;
     }
 
@@ -112,18 +130,21 @@ async function verifyRunnerStartupEnvironment(options = {}) {
       reason: null,
     };
   } catch (err) {
-    const reason = err?.message || 'Runner startup environment cleanup verification failed';
-    const hadCleanupAttempt = cleanedCgroups > 0 || cleanedWorkspaces > 0;
-    if (hadCleanupAttempt) {
-      await persistStartupFailureIfEnabled(reason, options);
+    const baseReason = err?.message || 'Runner startup environment cleanup verification failed';
+    let persistRes = { persisted: false, writeError: null };
+    if (cleanupAttempted) {
+      persistRes = await persistStartupFailureIfEnabled(baseReason, options);
     }
     return {
       verified: false,
-      cleanupFailed: hadCleanupAttempt,
-      persistentCleanupFailed: hadCleanupAttempt && Boolean(options.persistOnFailure || options.stateOptions),
+      cleanupFailed: cleanupAttempted,
+      persistentCleanupFailed: Boolean(persistRes.persisted),
+      stateWriteError: persistRes.writeError,
       cleanedCgroups,
       cleanedWorkspaces,
-      reason,
+      reason: persistRes.writeError
+        ? `${baseReason} (state write failed: ${persistRes.writeError})`
+        : baseReason,
     };
   }
 }

@@ -13,6 +13,8 @@ const {
   prepareJobsCgroupParent,
   createJobCgroup,
   cleanupJobCgroup,
+  readPids,
+  verifyJobCgroupsRemoved,
   readCgroupTelemetry,
 } = require('../src/cgroups');
 
@@ -156,23 +158,52 @@ test('createJobCgroup fails explicitly when required controller is missing', asy
   }
 });
 
-test('readCgroupTelemetry parses memory.peak, memory.events, and pids.events accurately', async () => {
+test('readCgroupTelemetry parses memory.peak, memory.current, memory.events, pids.events, pids.current, and cpu.stat accurately', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-cg-telemetry-'));
   try {
     await fs.writeFile(path.join(tmpDir, 'memory.peak'), '134217728\n', 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'memory.current'), '4096\n', 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'pids.current'), '0\n', 'utf8');
     await fs.writeFile(
       path.join(tmpDir, 'memory.events'),
       'low 0\nhigh 0\nmax 12\noom 1\noom_kill 1\noom_group_kill 0\n',
       'utf8'
     );
     await fs.writeFile(path.join(tmpDir, 'pids.events'), 'max 2\n', 'utf8');
+    await fs.writeFile(
+      path.join(tmpDir, 'cpu.stat'),
+      'usage_usec 12500\nuser_usec 10000\nsystem_usec 2500\nnr_periods 4\nnr_throttled 1\nthrottled_usec 500\n',
+      'utf8'
+    );
 
     const t = await readCgroupTelemetry(tmpDir);
     assert.equal(t.memoryPeakBytes, 134217728);
+    assert.equal(t.memoryCurrentBytes, 4096);
+    assert.equal(t.pidsCurrent, 0);
     assert.equal(t.oomKilled, true);
     assert.equal(t.pidsLimitHit, true);
     assert.equal(t.memoryEvents.oom_kill, 1);
     assert.equal(t.pidsEvents.max, 2);
+    assert.equal(t.cpuStat.usageUsec, 12500);
+    assert.equal(t.cpuStat.nrThrottled, 1);
+    assert.equal(t.telemetryFailed, false);
+    assert.deepEqual(t.telemetryErrors, []);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('readCgroupTelemetry does not fabricate zeroes when required telemetry files are missing or malformed', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-cg-telemetry-missing-'));
+  try {
+    await fs.writeFile(path.join(tmpDir, 'pids.events'), 'max notanumber\n', 'utf8');
+    const t = await readCgroupTelemetry(tmpDir);
+    assert.equal(t.telemetryFailed, true);
+    assert.equal(t.oomKilled, null);
+    assert.equal(t.pidsLimitHit, null);
+    assert.equal(t.memoryPeakBytes, null);
+    assert.equal(t.memoryCurrentBytes, null);
+    assert.ok(t.telemetryErrors.length >= 2);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
@@ -323,6 +354,213 @@ test('ec2 production cgroup rejects root, traversal, outside-subtree, and recurs
       }),
       (err) => err instanceof CgroupError && err.code === 'CGROUP_FILE_UNREADABLE'
     );
+  } finally {
+    resetLatchedBaseCgroups();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('readPids validates cgroup.procs tokens and distinguishes missing vs malformed files', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-cg-readpids-'));
+  try {
+    const validDir = path.join(tmpDir, 'valid');
+    await fs.mkdir(validDir, { recursive: true });
+    await fs.writeFile(path.join(validDir, 'cgroup.procs'), '101\n202\n', 'utf8');
+    assert.deepEqual(await readPids(validDir), [101, 202]);
+
+    await fs.writeFile(path.join(validDir, 'cgroup.procs'), '', 'utf8');
+    assert.deepEqual(await readPids(validDir), []);
+
+    for (const badContent of ['abc\n', '12abc\n', '0\n']) {
+      await fs.writeFile(path.join(validDir, 'cgroup.procs'), badContent, 'utf8');
+      await assert.rejects(
+        readPids(validDir),
+        (err) => err instanceof CgroupError && err.code === 'CGROUP_PROCS_MALFORMED'
+      );
+    }
+
+    const missingDir = path.join(tmpDir, 'missing');
+    assert.deepEqual(await readPids(missingDir, { allowMissing: true }), []);
+    await assert.rejects(
+      readPids(missingDir, { allowMissing: false }),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_NOT_FOUND'
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('verifyJobCgroupsRemoved distinguishes absent vs empty existing vs active job cgroups and fails closed on errors', async () => {
+  resetLatchedBaseCgroups();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-cg-verify-'));
+  const cgRoot = path.join(tmpDir, 'cgroup');
+  const serviceRel = '/system.slice/onlinejudge-runner.service';
+  const serviceDir = path.join(cgRoot, 'system.slice', 'onlinejudge-runner.service');
+  const mountsFile = path.join(tmpDir, 'mounts');
+  const selfCgFile = path.join(tmpDir, 'self_cgroup');
+  const opts = {
+    profile: 'ec2',
+    cgroupRoot: cgRoot,
+    servicePath: serviceRel,
+    mountsPath: mountsFile,
+    selfCgroupPath: selfCgFile,
+    disableCache: true,
+  };
+
+  try {
+    await createMockCgroupDir(serviceDir, { controllers: 'cpu memory pids', subtree: '+cpu +memory +pids' });
+    await fs.writeFile(mountsFile, `cgroup2 ${cgRoot} cgroup2 rw,relatime 0 0\n`, 'utf8');
+    await fs.writeFile(selfCgFile, `0::${serviceRel}\n`, 'utf8');
+
+    // Missing oj-jobs fails closed
+    await assert.rejects(
+      verifyJobCgroupsRemoved('job-v1', opts),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_JOBS_PARENT_UNREADABLE'
+    );
+
+    const jobsParent = path.join(serviceDir, 'oj-jobs');
+    await createMockCgroupDir(jobsParent, { controllers: 'cpu memory pids' });
+
+    // No job dirs -> removed: true
+    const cleanRes = await verifyJobCgroupsRemoved('job-v1', opts);
+    assert.equal(cleanRes.removed, true);
+    assert.deepEqual(cleanRes.existingDirs, []);
+    assert.deepEqual(cleanRes.remainingPids, []);
+
+    // Empty remaining phase dir -> removed: false
+    const compileDir = path.join(jobsParent, 'job-v1-compile');
+    await createMockCgroupDir(compileDir, { controllers: 'cpu memory pids', procs: '' });
+    const emptyRes = await verifyJobCgroupsRemoved('job-v1', opts);
+    assert.equal(emptyRes.removed, false);
+    assert.deepEqual(emptyRes.existingDirs, [compileDir]);
+    assert.deepEqual(emptyRes.remainingPids, []);
+
+    // Active PID remaining in tc dir -> removed: false with remainingPids
+    const tcDir = path.join(jobsParent, 'job-v1-tc-0');
+    await createMockCgroupDir(tcDir, { controllers: 'cpu memory pids', procs: '4242' });
+    const activeRes = await verifyJobCgroupsRemoved('job-v1', opts);
+    assert.equal(activeRes.removed, false);
+    assert.equal(activeRes.existingDirs.length, 2);
+    assert.deepEqual(activeRes.remainingPids, [4242]);
+
+    // Malformed cgroup.procs -> fails closed
+    await fs.writeFile(path.join(tcDir, 'cgroup.procs'), 'not-a-pid\n', 'utf8');
+    await assert.rejects(
+      verifyJobCgroupsRemoved('job-v1', opts),
+      (err) => err instanceof CgroupError && err.code === 'CGROUP_PROCS_MALFORMED'
+    );
+  } finally {
+    resetLatchedBaseCgroups();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('readCgroupTelemetry validates strict key-value format, required keys, duplicate keys, zero/positive values', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-cg-kv-rules-'));
+  try {
+    // 1. Valid zero counters (without optional oom_group_kill) -> false, telemetryFailed=false
+    await fs.writeFile(path.join(tmpDir, 'memory.events'), 'oom 0\noom_kill 0\n', 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'pids.events'), 'max 0\n', 'utf8');
+    const zeroRes = await readCgroupTelemetry(tmpDir);
+    assert.equal(zeroRes.oomKilled, false);
+    assert.equal(zeroRes.pidsLimitHit, false);
+    assert.equal(zeroRes.telemetryFailed, false);
+
+    // 2. Valid positive counters -> true, telemetryFailed=false
+    await fs.writeFile(path.join(tmpDir, 'memory.events'), 'oom 1\noom_kill 0\n', 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'pids.events'), 'max 3\n', 'utf8');
+    const posRes = await readCgroupTelemetry(tmpDir);
+    assert.equal(posRes.oomKilled, true);
+    assert.equal(posRes.pidsLimitHit, true);
+    assert.equal(posRes.telemetryFailed, false);
+
+    // 3. Missing required memory key (`oom_kill`) must fail closed with oomKilled=null
+    await fs.writeFile(path.join(tmpDir, 'memory.events'), 'low 0\nhigh 0\noom 0\n', 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'pids.events'), 'max 0\n', 'utf8');
+    const missingMemKey = await readCgroupTelemetry(tmpDir);
+    assert.equal(missingMemKey.oomKilled, null);
+    assert.equal(missingMemKey.pidsLimitHit, false);
+    assert.equal(missingMemKey.telemetryFailed, true);
+    assert.ok(missingMemKey.telemetryErrors.some((e) => e.includes('oom_kill')));
+
+    // 4. Missing required pids.events key (`max`) must fail closed with pidsLimitHit=null
+    await fs.writeFile(path.join(tmpDir, 'memory.events'), 'oom 0\noom_kill 0\n', 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'pids.events'), 'other 0\n', 'utf8');
+    const missingPidsKey = await readCgroupTelemetry(tmpDir);
+    assert.equal(missingPidsKey.oomKilled, false);
+    assert.equal(missingPidsKey.pidsLimitHit, null);
+    assert.equal(missingPidsKey.telemetryFailed, true);
+    assert.ok(missingPidsKey.telemetryErrors.some((e) => e.includes('max')));
+
+    // 5. Duplicate metric keys -> telemetryFailed=true, oomKilled=null
+    await fs.writeFile(path.join(tmpDir, 'memory.events'), 'oom 0\noom 1\noom_kill 0\n', 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'pids.events'), 'max 0\n', 'utf8');
+    const dupRes = await readCgroupTelemetry(tmpDir);
+    assert.equal(dupRes.oomKilled, null);
+    assert.equal(dupRes.telemetryFailed, true);
+    assert.ok(dupRes.telemetryErrors.some((e) => e.includes('Duplicate metric key')));
+
+    // 6. More than two tokens or out-of-range integer -> telemetryFailed=true, oomKilled=null
+    await fs.writeFile(path.join(tmpDir, 'memory.events'), 'oom 0 extra\noom_kill 0\n', 'utf8');
+    const extraTokenRes = await readCgroupTelemetry(tmpDir);
+    assert.equal(extraTokenRes.oomKilled, null);
+    assert.equal(extraTokenRes.telemetryFailed, true);
+
+    await fs.writeFile(path.join(tmpDir, 'memory.events'), 'oom 9007199254740992\noom_kill 0\n', 'utf8');
+    const unsafeIntRes = await readCgroupTelemetry(tmpDir);
+    assert.equal(unsafeIntRes.oomKilled, null);
+    assert.equal(unsafeIntRes.telemetryFailed, true);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('verifyJobCgroupsRemoved detects hashed phase cgroup identifiers for 64-char jobIds and validates IDs', async () => {
+  resetLatchedBaseCgroups();
+  const { buildPhaseCgroupId } = require('../src/executionEngine');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-cg-hashed-'));
+  const cgRoot = path.join(tmpDir, 'cgroup');
+  const serviceRel = '/system.slice/onlinejudge-runner.service';
+  const serviceDir = path.join(cgRoot, 'system.slice', 'onlinejudge-runner.service');
+  const jobsParent = path.join(serviceDir, 'oj-jobs');
+  const mountsFile = path.join(tmpDir, 'mounts');
+  const selfCgFile = path.join(tmpDir, 'self_cgroup');
+  const opts = {
+    profile: 'ec2',
+    cgroupRoot: cgRoot,
+    servicePath: serviceRel,
+    mountsPath: mountsFile,
+    selfCgroupPath: selfCgFile,
+    disableCache: true,
+  };
+
+  try {
+    await createMockCgroupDir(serviceDir, { controllers: 'cpu memory pids', subtree: '+cpu +memory +pids' });
+    await createMockCgroupDir(jobsParent, { controllers: 'cpu memory pids' });
+    await fs.writeFile(mountsFile, `cgroup2 ${cgRoot} cgroup2 rw,relatime 0 0\n`, 'utf8');
+    await fs.writeFile(selfCgFile, `0::${serviceRel}\n`, 'utf8');
+
+    const longJobId = 'a'.repeat(64);
+    const compilePhaseId = buildPhaseCgroupId(longJobId, 'compile');
+    const execPhaseId = buildPhaseCgroupId(longJobId, 'tc-0');
+    assert.ok(compilePhaseId.length <= 64 && !compilePhaseId.startsWith(`${longJobId}-`));
+    assert.ok(execPhaseId.length <= 64 && !execPhaseId.startsWith(`${longJobId}-`));
+
+    // Reject invalid phase identifier before path access
+    await assert.rejects(
+      verifyJobCgroupsRemoved(longJobId, { ...opts, phaseCgroupIds: ['../escape'] }),
+      /Invalid jobId/
+    );
+
+    // Detect leftover empty hashed compile phase dir
+    const hashedDir = path.join(jobsParent, compilePhaseId);
+    await createMockCgroupDir(hashedDir, { controllers: 'cpu memory pids', procs: '' });
+    const detected = await verifyJobCgroupsRemoved(longJobId, {
+      ...opts,
+      phaseCgroupIds: [compilePhaseId, execPhaseId],
+    });
+    assert.equal(detected.removed, false);
+    assert.deepEqual(detected.existingDirs, [hashedDir]);
   } finally {
     resetLatchedBaseCgroups();
     await fs.rm(tmpDir, { recursive: true, force: true });

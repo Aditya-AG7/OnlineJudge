@@ -75,6 +75,8 @@ jobs:
         shell: bash
         run: |
           bash -n deploy/scripts/install-runner.sh
+          bash -n deploy/scripts/run-host-native-compat.sh
+          node --check runner/tests/host-native-compat.js
           bash deploy/scripts/install-runner.sh --validate-only --image ghcr.io/example/onlinejudge-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000
           BACKEND_ENV_FILE=./deploy/backend.prod.env.example docker compose --env-file deploy/compose.prod.env.example -f docker-compose.prod.yml config -q
           BACKEND_ENV_FILE=./deploy/backend.prod.env.example docker compose --env-file deploy/compose.prod.env.example -f docker-compose.prod.yml -f deploy/docker-compose.verify.yml config -q

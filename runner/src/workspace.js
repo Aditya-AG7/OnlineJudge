@@ -5,12 +5,11 @@ const DEFAULT_JOBS_DIR = process.env.JOBS_DIR || '/opt/onlinejudge/jobs';
 
 const JOB_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
-const SANDBOX_UID = 65534;
-const SANDBOX_GID = 65534;
-
 const PERMISSIONS = {
   JOBS_ROOT: 0o711,
-  JOB_DIR: 0o700,
+  // 0o711 allows mapped UID/GID 65534 to traverse to nsjail bind-mounts without granting directory listing (r).
+  // Traversal mode 0o711 alone does NOT isolate jobs; confidentiality relies on mount namespaces and unique paths.
+  JOB_DIR: 0o711,
   SRC_DIR: 0o755,
   SRC_FILE: 0o644,
   BUILD_DIR: 0o733,
@@ -49,49 +48,102 @@ function validateSourceFilePath(srcDir, fileName) {
   return resolved;
 }
 
-async function ensureDirWithMode(dirPath, mode) {
-  await fs.mkdir(dirPath, { recursive: true });
-  await fs.chmod(dirPath, mode);
+async function ensureExclusiveDirWithMode(dirPath, mode, fsOps = fs) {
+  await fsOps.mkdir(dirPath, { mode });
+  await fsOps.chmod(dirPath, mode);
+}
+
+async function ensureNestedSrcDir(srcDir, parentDir, mode, fsOps = fs) {
+  const rel = path.relative(srcDir, parentDir);
+  if (!rel || rel === '.') return;
+  const segments = rel.split(path.sep).filter(Boolean);
+  let cur = srcDir;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    try {
+      await fsOps.mkdir(cur, { mode });
+    } catch (err) {
+      if (err.code !== 'EEXIST') {
+        throw err;
+      }
+      const st = await fsOps.lstat(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Unsafe source intermediate directory: "${cur}"`);
+      }
+    }
+    await fsOps.chmod(cur, mode);
+  }
 }
 
 /**
- * Creates a per-job workspace under jobsRoot with the required permissions:
- * - job dir: 0700
+ * Creates a per-job workspace exclusively beneath jobsRoot with exact umask-independent permissions:
+ * - job dir: 0711 (runner-owned traversal only; does not independently guarantee cross-job confidentiality)
  * - src dir: 0755, source files: 0644
  * - build dir: 0733
- * - meta dir: 0700
+ * - meta dir: 0700 (never mounted into sandbox)
  */
 async function createJobWorkspace(jobId, files = {}, options = {}) {
   validateJobId(jobId);
+  const fsOps = options.fsOps || fs;
   const jobsRoot = path.resolve(options.jobsRoot || DEFAULT_JOBS_DIR);
+
+  let rootCreated = false;
+  try {
+    const rootStat = await fsOps.lstat(jobsRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new Error(`Unsafe jobsRoot "${jobsRoot}": must be a real non-symlink directory`);
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      throw err;
+    }
+    await fsOps.mkdir(jobsRoot, { recursive: true, mode: PERMISSIONS.JOBS_ROOT });
+    rootCreated = true;
+  }
+
+  if (rootCreated || (typeof process.getuid === 'function' && process.getuid() === 0)) {
+    await fsOps.chmod(jobsRoot, PERMISSIONS.JOBS_ROOT);
+  }
+
   const jobDir = path.join(jobsRoot, jobId);
   const srcDir = path.join(jobDir, 'src');
   const buildDir = path.join(jobDir, 'build');
   const metaDir = path.join(jobDir, 'meta');
 
-  await fs.mkdir(jobsRoot, { recursive: true });
-  if (typeof process.getuid === 'function' && process.getuid() === 0) {
-    await fs.chmod(jobsRoot, PERMISSIONS.JOBS_ROOT);
-  }
-  await ensureDirWithMode(jobDir, PERMISSIONS.JOB_DIR);
-  if (typeof process.getuid === 'function' && process.getuid() === 0) {
-    await fs.chown(jobDir, SANDBOX_UID, SANDBOX_GID);
-  }
-  await ensureDirWithMode(srcDir, PERMISSIONS.SRC_DIR);
-  await ensureDirWithMode(buildDir, PERMISSIONS.BUILD_DIR);
-  await ensureDirWithMode(metaDir, PERMISSIONS.META_DIR);
+  // Exclusive non-recursive creation: reject any pre-existing directory or symlink rather than reusing/deleting it.
+  await fsOps.mkdir(jobDir, { mode: PERMISSIONS.JOB_DIR });
 
-  for (const [fileName, content] of Object.entries(files)) {
-    const targetPath = validateSourceFilePath(srcDir, fileName);
-    const parentDir = path.dirname(targetPath);
-    if (parentDir !== srcDir) {
-      await ensureDirWithMode(parentDir, PERMISSIONS.SRC_DIR);
+  try {
+    await fsOps.chmod(jobDir, PERMISSIONS.JOB_DIR);
+    await ensureExclusiveDirWithMode(srcDir, PERMISSIONS.SRC_DIR, fsOps);
+    await ensureExclusiveDirWithMode(buildDir, PERMISSIONS.BUILD_DIR, fsOps);
+    await ensureExclusiveDirWithMode(metaDir, PERMISSIONS.META_DIR, fsOps);
+
+    for (const [fileName, content] of Object.entries(files)) {
+      const targetPath = validateSourceFilePath(srcDir, fileName);
+      const parentDir = path.dirname(targetPath);
+      if (parentDir !== srcDir) {
+        await ensureNestedSrcDir(srcDir, parentDir, PERMISSIONS.SRC_DIR, fsOps);
+      }
+      await fsOps.writeFile(targetPath, content, { encoding: 'utf8', mode: PERMISSIONS.SRC_FILE });
+      await fsOps.chmod(targetPath, PERMISSIONS.SRC_FILE);
     }
-    await fs.writeFile(targetPath, content, { encoding: 'utf8' });
-    await fs.chmod(targetPath, PERMISSIONS.SRC_FILE);
-  }
 
-  return { jobId, jobDir, srcDir, buildDir, metaDir };
+    return { jobId, jobDir, srcDir, buildDir, metaDir };
+  } catch (initErr) {
+    try {
+      await fsOps.rm(jobDir, { recursive: true, force: true });
+    } catch (cleanupErr) {
+      const wrappedErr = new Error(
+        `Partial workspace initialization failed (${initErr?.message || initErr}) and removal of "${jobDir}" failed: ${cleanupErr?.message || cleanupErr}`
+      );
+      wrappedErr.code = 'WORKSPACE_CLEANUP_FAILED';
+      wrappedErr.cause = cleanupErr;
+      wrappedErr.initializationError = initErr;
+      throw wrappedErr;
+    }
+    throw initErr;
+  }
 }
 
 function isPermissionError(err) {
@@ -261,18 +313,21 @@ async function cleanupJobWorkspace(jobId, options = {}) {
   let terminationConfirmed = false;
   const confirmTermination = async () => {
     if (terminationConfirmed) return;
-    if (options.confirmJobTerminated === false) {
+    if (options.confirmJobTerminated !== true) {
       throw new Error(
-        `Refusing cleanup permission escalation for "${jobId}": sandbox job termination and cgroup cleanup are not confirmed`
+        `Refusing cleanup permission escalation for "${jobId}": affirmative sandbox job termination confirmation is required`
       );
     }
-    if (typeof options.verifyJobCgroupsClean === 'function') {
-      const clean = await options.verifyJobCgroupsClean(jobId);
-      if (!clean) {
-        throw new Error(
-          `Refusing cleanup permission escalation for "${jobId}": sandbox cgroup is not empty or still exists`
-        );
-      }
+    if (typeof options.verifyJobCgroupsClean !== 'function') {
+      throw new Error(
+        `Refusing cleanup permission escalation for "${jobId}": cgroup removal verifier function is required`
+      );
+    }
+    const clean = await options.verifyJobCgroupsClean(jobId);
+    if (clean !== true) {
+      throw new Error(
+        `Refusing cleanup permission escalation for "${jobId}": sandbox cgroup is not empty or still exists`
+      );
     }
     terminationConfirmed = true;
   };

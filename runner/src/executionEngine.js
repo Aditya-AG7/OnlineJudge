@@ -13,7 +13,7 @@ const {
   DEFAULT_MAX_OUTPUT_BYTES,
   runSandboxedJob,
 } = require('./sandboxRunner');
-const { prepareJobsCgroupParent, readPids } = require('./cgroups');
+const { verifyJobCgroupsRemoved } = require('./cgroups');
 
 const MAX_JOB_DEADLINE_MS = 600_000;
 const DEFAULT_JOB_DEADLINE_MS = 180_000;
@@ -51,7 +51,11 @@ function isCleanupFailureError(err) {
   if (!err || typeof err.code !== 'string') {
     return false;
   }
-  return err.code === 'CGROUP_CLEANUP_TIMEOUT' || err.code === 'CGROUP_RMDIR_FAILED';
+  return (
+    err.code === 'CGROUP_CLEANUP_TIMEOUT' ||
+    err.code === 'CGROUP_RMDIR_FAILED' ||
+    err.code === 'WORKSPACE_CLEANUP_FAILED'
+  );
 }
 
 const RESULT_STATUS = Object.freeze({
@@ -93,6 +97,12 @@ function isNsjailInternalFailure(runResult) {
   );
 }
 
+function hasUnresolvedTelemetryFailure(runResult) {
+  const telemetry = runResult?.cgroupTelemetry;
+  if (!telemetry) return false;
+  return Boolean(telemetry.telemetryFailed || telemetry.oomKilled === null);
+}
+
 function classifyCompileResult(runResult, missingArtifact = null) {
   if (isNsjailInternalFailure(runResult)) {
     return {
@@ -107,11 +117,23 @@ function classifyCompileResult(runResult, missingArtifact = null) {
     return { status: RESULT_STATUS.COMPILATION_TIMEOUT, error: null };
   }
   if (
-    runResult.cgroupTelemetry?.oomKilled ||
-    runResult.cgroupTelemetry?.pidsLimitHit ||
+    runResult.cgroupTelemetry?.oomKilled === true ||
+    runResult.cgroupTelemetry?.pidsLimitHit === true ||
     runResult.outputLimitExceeded
   ) {
     return { status: RESULT_STATUS.COMPILATION_RESOURCE_LIMIT_EXCEEDED, error: null };
+  }
+  if (
+    hasUnresolvedTelemetryFailure(runResult) &&
+    (runResult.exitCode === 0 || runResult.signal === 'SIGKILL' || runResult.exitCode === 137)
+  ) {
+    return {
+      status: RESULT_STATUS.INTERNAL_ERROR,
+      error: {
+        code: 'CGROUP_TELEMETRY_FAILED',
+        message: 'Cgroup telemetry failed during compilation; refusing unreliable status classification',
+      },
+    };
   }
   if (runResult.exitCode !== 0 || runResult.signal !== null) {
     return { status: RESULT_STATUS.COMPILE_ERROR, error: null };
@@ -144,8 +166,20 @@ function classifyExecutionResult(runResult) {
   if (runResult.timedOut) {
     return { status: RESULT_STATUS.TIME_LIMIT_EXCEEDED, error: null };
   }
-  if (runResult.cgroupTelemetry?.oomKilled) {
+  if (runResult.cgroupTelemetry?.oomKilled === true) {
     return { status: RESULT_STATUS.MEMORY_LIMIT_EXCEEDED, error: null };
+  }
+  if (
+    hasUnresolvedTelemetryFailure(runResult) &&
+    (runResult.exitCode === 0 || runResult.signal === 'SIGKILL' || runResult.exitCode === 137)
+  ) {
+    return {
+      status: RESULT_STATUS.INTERNAL_ERROR,
+      error: {
+        code: 'CGROUP_TELEMETRY_FAILED',
+        message: 'Cgroup telemetry failed during execution; cannot rule out OOM or resource violation',
+      },
+    };
   }
   if (runResult.exitCode !== 0 || runResult.signal !== null) {
     return { status: RESULT_STATUS.RUNTIME_ERROR, error: null };
@@ -167,7 +201,7 @@ function formatRunOutcome(runResult, classification) {
     outputBytes: runResult.outputBytes,
     outputTruncated: Boolean(runResult.outputLimitExceeded),
     timedOut: Boolean(runResult.timedOut),
-    oomKilled: Boolean(runResult.cgroupTelemetry?.oomKilled),
+    oomKilled: runResult.cgroupTelemetry?.oomKilled ?? null,
     durationMs: runResult.durationMs,
     memoryPeakBytes: runResult.cgroupTelemetry?.memoryPeakBytes ?? null,
     error: classification.error,
@@ -260,6 +294,7 @@ async function executeJob(
   let compileResult = null;
   const executions = [];
   let resultToReturn = null;
+  const registeredPhaseCgroupIds = new Set();
 
   try {
     if (jobAbortController.signal.aborted) {
@@ -283,8 +318,10 @@ async function executeJob(
       workspaceCreated = true;
 
       if (langConfig.requiresCompile) {
+        const compilePhaseId = buildPhaseCgroupId(jobId, 'compile');
+        registeredPhaseCgroupIds.add(compilePhaseId);
         const rawCompile = await runSandbox({
-          jobId: buildPhaseCgroupId(jobId, 'compile'),
+          jobId: compilePhaseId,
           language,
           phase: 'compile',
           command: [...langConfig.compileCommand],
@@ -327,7 +364,8 @@ async function executeJob(
             rawCompile.signal === null &&
             !rawCompile.timedOut &&
             !rawCompile.outputLimitExceeded &&
-            !rawCompile.cgroupTelemetry?.oomKilled;
+            !rawCompile.cgroupTelemetry?.oomKilled &&
+            !hasUnresolvedTelemetryFailure(rawCompile);
 
           const missingArtifact = cleanExit
             ? await findMissingArtifact(
@@ -386,8 +424,10 @@ async function executeJob(
           const tcId = tc.id !== undefined ? String(tc.id) : String(i);
           const stdin = tc.stdin !== undefined && tc.stdin !== null ? tc.stdin : '';
 
+          const execPhaseId = buildPhaseCgroupId(jobId, `tc-${i}`);
+          registeredPhaseCgroupIds.add(execPhaseId);
           const rawExec = await runSandbox({
-            jobId: buildPhaseCgroupId(jobId, `tc-${i}`),
+            jobId: execPhaseId,
             language,
             phase: 'execute',
             command: [...langConfig.executeCommand],
@@ -513,37 +553,67 @@ async function executeJob(
     if (abortSignal) {
       abortSignal.removeEventListener('abort', onExternalAbort);
     }
-    if (workspaceCreated) {
+    const usingProductionSandbox = !deps.runSandboxedJob;
+    const hasMockCg = Boolean(cgroupOptions && Object.keys(cgroupOptions).length > 0);
+    const registeredPhaseIds = [...registeredPhaseCgroupIds];
+
+    const verifyCgroupsClean = usingProductionSandbox
+      ? async () => {
+          const status = await verifyJobCgroupsRemoved(jobId, {
+            ...cgroupOptions,
+            phaseCgroupIds: registeredPhaseIds,
+          });
+          return Boolean(status.removed);
+        }
+      : typeof deps.verifyJobCgroupsClean === 'function'
+        ? () =>
+            deps.verifyJobCgroupsClean(jobId, {
+              ...cgroupOptions,
+              phaseCgroupIds: registeredPhaseIds,
+            })
+        : hasMockCg
+          ? async () => {
+              const status = await verifyJobCgroupsRemoved(jobId, {
+                ...cgroupOptions,
+                phaseCgroupIds: registeredPhaseIds,
+              });
+              return Boolean(status.removed);
+            }
+          : null;
+
+    if (workspaceCreated || registeredPhaseIds.length > 0) {
       onCleanupStateChange?.(true);
       try {
-        const hasMockCg = Boolean(cgroupOptions && Object.keys(cgroupOptions).length > 0);
-        const verifyJobCgroupsClean =
-          !deps.runSandboxedJob && (process.platform === 'linux' || hasMockCg)
-            ? async () => {
-                try {
-                  const { jobsParent } = await prepareJobsCgroupParent(cgroupOptions);
-                  const entries = await fs.readdir(jobsParent, { withFileTypes: true });
-                  const prefix = `${jobId}-`;
-                  for (const entry of entries) {
-                    if (!entry.isDirectory() || !entry.name.startsWith(prefix)) continue;
-                    const pids = await readPids(path.join(jobsParent, entry.name));
-                    if (pids.length > 0) return false;
-                    return false;
-                  }
-                  return true;
-                } catch {
-                  return false;
-                }
-              }
-            : undefined;
+        let cgroupsVerified = true;
+        if (verifyCgroupsClean) {
+          const removed = await verifyCgroupsClean();
+          if (removed !== true) {
+            cgroupsVerified = false;
+            cleanupFailed = true;
+            if (resultToReturn && !resultToReturn.error) {
+              resultToReturn.error = {
+                code: 'CGROUP_CLEANUP_VERIFICATION_FAILED',
+                message: `Residual job cgroup remains for "${jobId}"; workspace preserved for inspection`,
+              };
+            }
+          }
+        }
 
-        await cleanupWorkspace(jobId, {
-          ...workspaceOptions,
-          confirmJobTerminated: !cleanupFailed,
-          verifyJobCgroupsClean,
-        });
-      } catch {
+        if (cgroupsVerified && workspaceCreated) {
+          await cleanupWorkspace(jobId, {
+            ...workspaceOptions,
+            confirmJobTerminated: !cleanupFailed,
+            verifyJobCgroupsClean: verifyCgroupsClean || (() => true),
+          });
+        }
+      } catch (cleanupErr) {
         cleanupFailed = true;
+        if (resultToReturn && !resultToReturn.error) {
+          resultToReturn.error = {
+            code: cleanupErr?.code || 'CLEANUP_VERIFICATION_FAILED',
+            message: cleanupErr?.message || 'Cleanup verification failed',
+          };
+        }
       } finally {
         onCleanupStateChange?.(false);
       }
@@ -569,5 +639,6 @@ module.exports = {
   isNsjailInternalFailure,
   classifyCompileResult,
   classifyExecutionResult,
+  formatRunOutcome,
   executeJob,
 };

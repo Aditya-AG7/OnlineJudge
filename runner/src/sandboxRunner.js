@@ -16,6 +16,54 @@ const { resolveSeccompPolicySync } = require('./seccomp');
 
 const DEFAULT_BASE_DIR = process.env.ONLINEJUDGE_BASE_DIR || '/opt/onlinejudge';
 const DEFAULT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024; // 2 MiB
+const FORBIDDEN_SANDBOX_ENV_KEYS = new Set([
+  'LD_LIBRARY_PATH',
+  'LD_PRELOAD',
+  'LD_AUDIT',
+  'LD_DEBUG',
+  'LD_PROFILE',
+  'LD_DYNAMIC_WEAK',
+  'LD_ORIGIN_PATH',
+  'LD_CONFIG_FILE',
+  'GCONV_PATH',
+  'GETCONF_DIR',
+  'HOSTALIASES',
+  'LOCPATH',
+  'NLSPATH',
+  'RESOLV_HOST_CONF',
+  'RES_OPTIONS',
+  'PATH',
+  'HOME',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+]);
+
+function validateExtraEnvEntries(extraEnv) {
+  if (!extraEnv || typeof extraEnv !== 'object' || Array.isArray(extraEnv)) {
+    throw new Error('extraEnv must be a plain object');
+  }
+  const entries = [];
+  for (const [key, value] of Object.entries(extraEnv)) {
+    if (
+      typeof key !== 'string' ||
+      key.length === 0 ||
+      key.includes('=') ||
+      key.includes('\0')
+    ) {
+      throw new Error(`Invalid sandbox environment variable name: "${key}"`);
+    }
+    const upper = key.toUpperCase();
+    if (upper.startsWith('LD_') || FORBIDDEN_SANDBOX_ENV_KEYS.has(upper)) {
+      throw new Error(`Forbidden sandbox environment override: "${key}"`);
+    }
+    if (typeof value !== 'string' || value.includes('\0')) {
+      throw new Error(`Invalid sandbox environment value for "${key}"`);
+    }
+    entries.push([key, value]);
+  }
+  return entries;
+}
 
 function buildNsjailArgs({
   language,
@@ -57,6 +105,7 @@ function buildNsjailArgs({
     ...(quiet ? ['--really_quiet'] : []),
     '--mode',
     'o',
+    '--disable_proc',
     '--user',
     '65534:65534:1',
     '--group',
@@ -112,7 +161,11 @@ function buildNsjailArgs({
     '/sandbox/tmp',
   ];
 
-  for (const [k, v] of Object.entries(extraEnv)) {
+  if (language === 'java') {
+    args.push('--env', 'LD_LIBRARY_PATH=/opt/toolchain/lib');
+  }
+
+  for (const [k, v] of validateExtraEnvEntries(extraEnv)) {
     args.push('--env', `${k}=${v}`);
   }
 

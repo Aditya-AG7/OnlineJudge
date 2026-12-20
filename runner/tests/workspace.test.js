@@ -26,6 +26,8 @@ test('createJobWorkspace enforces exact directory and file permissions and clean
     );
 
     if (process.platform !== 'win32') {
+      assert.equal(PERMISSIONS.JOB_DIR, 0o711);
+      assert.equal(PERMISSIONS.META_DIR, 0o700);
       assert.equal(await getMode(ws.jobDir), PERMISSIONS.JOB_DIR);
       assert.equal(await getMode(ws.srcDir), PERMISSIONS.SRC_DIR);
       assert.equal(await getMode(ws.buildDir), PERMISSIONS.BUILD_DIR);
@@ -184,19 +186,37 @@ test('cleanupJobWorkspace uses minimal non-world-writable permissions only after
     },
   };
 
-  // 1. Refuse escalation when job termination / cgroup cleanup is NOT confirmed
+  // 1. Refuse escalation when job termination / cgroup cleanup is NOT affirmatively confirmed
   await assert.rejects(
     cleanupJobWorkspace('job-perm-1', {
       jobsRoot,
       fsOps: mockFsOps,
       confirmJobTerminated: false,
+      verifyJobCgroupsClean: async () => true,
     }),
-    /not confirmed/
+    /affirmative sandbox job termination confirmation/
   );
   await assert.rejects(
     cleanupJobWorkspace('job-perm-1', {
       jobsRoot,
       fsOps: mockFsOps,
+      verifyJobCgroupsClean: async () => true,
+    }),
+    /affirmative sandbox job termination confirmation/
+  );
+  await assert.rejects(
+    cleanupJobWorkspace('job-perm-1', {
+      jobsRoot,
+      fsOps: mockFsOps,
+      confirmJobTerminated: true,
+    }),
+    /cgroup removal verifier function is required/
+  );
+  await assert.rejects(
+    cleanupJobWorkspace('job-perm-1', {
+      jobsRoot,
+      fsOps: mockFsOps,
+      confirmJobTerminated: true,
       verifyJobCgroupsClean: async () => false,
     }),
     /cgroup is not empty/
@@ -255,4 +275,149 @@ test('cleanupJobWorkspace uses minimal non-world-writable permissions only after
     cleanupJobWorkspace('../bad', { jobsRoot, fsOps: mockFsOps }),
     /Invalid jobId/
   );
+});
+
+test('createJobWorkspace rejects existing job directories without deleting them, cleans partial creation failures, and sets nested src permissions', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-ws-exclusive-'));
+  const previousUmask = process.umask(0o077);
+
+  try {
+    // 1. Pre-existing job directory must be rejected and left untouched
+    const existingJobDir = path.join(tmpRoot, 'existing-job-1');
+    const sentinelFile = path.join(existingJobDir, 'sentinel.txt');
+    await fs.mkdir(existingJobDir, { mode: 0o700 });
+    await fs.writeFile(sentinelFile, 'KEEP_ME', 'utf8');
+
+    await assert.rejects(
+      createJobWorkspace('existing-job-1', { 'main.c': 'int main(){return 0;}' }, { jobsRoot: tmpRoot }),
+      { code: 'EEXIST' }
+    );
+    assert.equal(await fs.readFile(sentinelFile, 'utf8'), 'KEEP_ME');
+
+    // 2. Partial creation failure (invalid traversal after exclusive jobDir creation) must clean newly created dir only
+    await assert.rejects(
+      createJobWorkspace('partial-job-1', { '../escape.c': 'bad' }, { jobsRoot: tmpRoot }),
+      /Path traversal/
+    );
+    await assert.rejects(fs.stat(path.join(tmpRoot, 'partial-job-1')), { code: 'ENOENT' });
+
+    // 3. Nested intermediate source directories receive 0755 despite restrictive umask (0077)
+    const ws = await createJobWorkspace(
+      'nested-src-job',
+      { 'pkg/sub/deep/Main.java': 'class Main {}' },
+      { jobsRoot: tmpRoot }
+    );
+    if (process.platform !== 'win32') {
+      assert.equal(await getMode(ws.jobDir), 0o711);
+      assert.equal(await getMode(ws.metaDir), 0o700);
+      assert.equal(await getMode(path.join(ws.srcDir, 'pkg')), 0o755);
+      assert.equal(await getMode(path.join(ws.srcDir, 'pkg', 'sub')), 0o755);
+      assert.equal(await getMode(path.join(ws.srcDir, 'pkg', 'sub', 'deep')), 0o755);
+      assert.equal(await getMode(path.join(ws.srcDir, 'pkg', 'sub', 'deep', 'Main.java')), 0o644);
+    }
+
+    // 4. Symlink jobsRoot rejected during cleanup (and during creation when platform supports symlinks)
+    const realTarget = path.join(tmpRoot, 'real-jobs-target');
+    const symlinkJobsRoot = path.join(tmpRoot, 'symlink-jobs-root');
+    await fs.mkdir(realTarget, { recursive: true });
+    let symlinkCreated = false;
+    try {
+      await fs.symlink(realTarget, symlinkJobsRoot, 'dir');
+      symlinkCreated = true;
+    } catch {
+      // Unprivileged Windows environments may forbid symlinks; symlink check on cleanup is also covered via mockFsOps
+    }
+    if (symlinkCreated) {
+      await assert.rejects(
+        createJobWorkspace('sym-job', { 'main.c': 'int main(){return 0;}' }, { jobsRoot: symlinkJobsRoot }),
+        /Unsafe jobsRoot|symbolic link/
+      );
+      await assert.rejects(
+        cleanupJobWorkspace('sym-job', { jobsRoot: symlinkJobsRoot }),
+        /Unsafe jobsRoot/
+      );
+    }
+  } finally {
+    process.umask(previousUmask);
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('createJobWorkspace throws WORKSPACE_CLEANUP_FAILED when partial cleanup fails while preserving EEXIST directories', async () => {
+  const jobsRoot = path.resolve('/mock/partial-jobs');
+  const jobDir = path.join(jobsRoot, 'partial-fail-job');
+  const srcDir = path.join(jobDir, 'src');
+  let rmCalled = false;
+
+  // 1. Initialization fails after exclusive mkdir(jobDir), and rm also fails -> WORKSPACE_CLEANUP_FAILED
+  await assert.rejects(
+    createJobWorkspace(
+      'partial-fail-job',
+      { 'main.c': 'int main(){return 0;}' },
+      {
+        jobsRoot,
+        fsOps: {
+          async lstat(p) {
+            if (p === jobsRoot) {
+              return { isSymbolicLink: () => false, isDirectory: () => true };
+            }
+            const err = new Error(`ENOENT ${p}`);
+            err.code = 'ENOENT';
+            throw err;
+          },
+          async mkdir(p) {
+            if (p === srcDir) {
+              const e = new Error('ENOSPC: no space left on device');
+              e.code = 'ENOSPC';
+              throw e;
+            }
+          },
+          async chmod() {},
+          async writeFile() {},
+          async rm() {
+            rmCalled = true;
+            const e = new Error('EPERM: operation not permitted removing partial dir');
+            e.code = 'EPERM';
+            throw e;
+          },
+        },
+      }
+    ),
+    (err) =>
+      err.code === 'WORKSPACE_CLEANUP_FAILED' &&
+      err.initializationError?.code === 'ENOSPC' &&
+      err.cause?.code === 'EPERM'
+  );
+  assert.equal(rmCalled, true);
+
+  // 2. EEXIST on pre-existing job directory must never invoke rm
+  let eexistRmCalled = false;
+  await assert.rejects(
+    createJobWorkspace(
+      'existing-job-dir',
+      { 'main.c': 'int main(){return 0;}' },
+      {
+        jobsRoot,
+        fsOps: {
+          async lstat() {
+            return { isSymbolicLink: () => false, isDirectory: () => true };
+          },
+          async mkdir(p) {
+            if (p === path.join(jobsRoot, 'existing-job-dir')) {
+              const e = new Error('EEXIST');
+              e.code = 'EEXIST';
+              throw e;
+            }
+          },
+          async chmod() {},
+          async writeFile() {},
+          async rm() {
+            eexistRmCalled = true;
+          },
+        },
+      }
+    ),
+    { code: 'EEXIST' }
+  );
+  assert.equal(eexistRmCalled, false);
 });

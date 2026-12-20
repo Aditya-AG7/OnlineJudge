@@ -175,23 +175,48 @@ async function verifyControllers(cgroupDir, required = REQUIRED_CONTROLLERS) {
   return available;
 }
 
-async function readPids(cgroupDir) {
+async function readPids(cgroupDir, { allowMissing = true } = {}) {
+  const procsPath = path.join(cgroupDir, 'cgroup.procs');
+  let raw;
   try {
-    const raw = await fs.readFile(path.join(cgroupDir, 'cgroup.procs'), 'utf8');
-    return raw
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((s) => Number.parseInt(s, 10))
-      .filter((n) => Number.isInteger(n) && n > 0);
+    raw = await fs.readFile(procsPath, 'utf8');
   } catch (err) {
-    if (err.code === 'ENOENT') return [];
+    if (err.code === 'ENOENT') {
+      if (allowMissing) {
+        return [];
+      }
+      throw new CgroupError(
+        'CGROUP_NOT_FOUND',
+        `Cgroup directory or procs file does not exist: ${procsPath}`,
+        err
+      );
+    }
     throw new CgroupError(
       'CGROUP_PROCS_UNREADABLE',
-      `Unable to read ${path.join(cgroupDir, 'cgroup.procs')}: ${err.message}`,
+      `Unable to read ${procsPath}: ${err.message}`,
       err
     );
   }
+
+  const tokens = raw.trim().split(/\s+/).filter(Boolean);
+  const pids = [];
+  for (const token of tokens) {
+    if (!/^[1-9]\d*$/.test(token)) {
+      throw new CgroupError(
+        'CGROUP_PROCS_MALFORMED',
+        `Malformed PID entry "${token}" in ${procsPath}`
+      );
+    }
+    const parsed = Number.parseInt(token, 10);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      throw new CgroupError(
+        'CGROUP_PROCS_MALFORMED',
+        `Out-of-range PID entry "${token}" in ${procsPath}`
+      );
+    }
+    pids.push(parsed);
+  }
+  return pids;
 }
 
 async function evacuateInternalProcesses(parentDir, daemonSubdir) {
@@ -592,71 +617,301 @@ async function cleanupJobCgroup(jobCgroupDir, options = {}) {
   }
 }
 
-function parseKeyValueMetrics(raw) {
+/**
+ * Verifies that all compile and execution phase cgroups for jobId (including any
+ * hashed >64-char registered phase identifiers) have been removed and contain
+ * zero lingering processes. Fails closed on invalid IDs, permission errors,
+ * unreadable jobs parent or cgroup files, malformed cgroup.procs, or existing
+ * (even empty) job cgroup directories.
+ */
+async function verifyJobCgroupsRemoved(jobId, options = {}) {
+  validateJobId(jobId);
+  const profile = getCgroupProfile(options);
+  await detectCgroupV2Mount(profile.cgroupRoot, options.mountsPath);
+  const baseDir = await resolveBaseCgroupDir(profile, options);
+  const jobsParent = path.resolve(path.join(baseDir, profile.jobsSubdir));
+
+  const registeredPhaseIds = new Set();
+  if (options.phaseCgroupIds !== undefined && options.phaseCgroupIds !== null) {
+    if (typeof options.phaseCgroupIds[Symbol.iterator] !== 'function') {
+      throw new CgroupError(
+        'CGROUP_INVALID_PHASE_ID',
+        'phaseCgroupIds must be an iterable collection of valid cgroup identifiers'
+      );
+    }
+    for (const phaseId of options.phaseCgroupIds) {
+      validateJobId(phaseId);
+      const candidateDir = path.resolve(jobsParent, phaseId);
+      if (path.dirname(candidateDir) !== jobsParent || path.basename(candidateDir) !== phaseId) {
+        throw new CgroupError(
+          'CGROUP_INVALID_PHASE_ID',
+          `Phase cgroup identifier "${phaseId}" escapes jobsParent`
+        );
+      }
+      registeredPhaseIds.add(phaseId);
+    }
+  }
+
+  let entries;
+  try {
+    entries = await fs.readdir(jobsParent, { withFileTypes: true });
+  } catch (err) {
+    throw new CgroupError(
+      'CGROUP_JOBS_PARENT_UNREADABLE',
+      `Unable to inspect jobs cgroup parent ${jobsParent}: ${err.message}`,
+      err
+    );
+  }
+
+  const phasePrefix = `${jobId}-`;
+  const existingDirs = [];
+  const remainingPids = [];
+
+  for (const entry of entries) {
+    if (
+      entry.name !== jobId &&
+      !entry.name.startsWith(phasePrefix) &&
+      !registeredPhaseIds.has(entry.name)
+    ) {
+      continue;
+    }
+
+    const dirPath = path.join(jobsParent, entry.name);
+    if (!entry.isDirectory()) {
+      throw new CgroupError(
+        'CGROUP_UNEXPECTED_ENTRY',
+        `Unexpected non-directory cgroup entry ${dirPath}`
+      );
+    }
+
+    existingDirs.push(dirPath);
+    const pids = await readPids(dirPath, { allowMissing: false });
+    for (const pid of pids) {
+      remainingPids.push(pid);
+    }
+  }
+
+  for (const phaseId of registeredPhaseIds) {
+    const phaseDir = path.join(jobsParent, phaseId);
+    if (existingDirs.includes(phaseDir)) continue;
+    try {
+      await fs.lstat(phaseDir);
+      existingDirs.push(phaseDir);
+      const pids = await readPids(phaseDir, { allowMissing: false });
+      for (const pid of pids) {
+        remainingPids.push(pid);
+      }
+    } catch (err) {
+      if (err instanceof CgroupError) {
+        throw err;
+      }
+      if (err.code !== 'ENOENT') {
+        throw new CgroupError(
+          'CGROUP_PHASE_UNREADABLE',
+          `Unable to verify removal of registered phase cgroup ${phaseDir}: ${err.message}`,
+          err
+        );
+      }
+    }
+  }
+
+  return {
+    removed: existingDirs.length === 0 && remainingPids.length === 0,
+    jobsParent,
+    existingDirs,
+    remainingPids,
+  };
+}
+
+function parseKeyValueMetrics(raw, sourceLabel = 'cgroup metric file') {
   const result = {};
+  let parsedLines = 0;
   for (const line of raw.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     const parts = trimmed.split(/\s+/);
-    if (parts.length >= 2) {
-      const val = Number.parseInt(parts[1], 10);
-      if (Number.isFinite(val)) {
-        result[parts[0]] = val;
-      }
+    if (parts.length !== 2 || !parts[0] || !/^\d+$/.test(parts[1])) {
+      throw new CgroupError(
+        'CGROUP_TELEMETRY_MALFORMED',
+        `Malformed metric line "${trimmed}" in ${sourceLabel}`
+      );
     }
+    const [key, rawVal] = parts;
+    if (Object.prototype.hasOwnProperty.call(result, key)) {
+      throw new CgroupError(
+        'CGROUP_TELEMETRY_MALFORMED',
+        `Duplicate metric key "${key}" in ${sourceLabel}`
+      );
+    }
+    const val = Number.parseInt(rawVal, 10);
+    if (!Number.isSafeInteger(val)) {
+      throw new CgroupError(
+        'CGROUP_TELEMETRY_MALFORMED',
+        `Numeric metric value out of safe integer range in ${sourceLabel}`
+      );
+    }
+    result[key] = val;
+    parsedLines += 1;
+  }
+  if (parsedLines === 0) {
+    throw new CgroupError('CGROUP_TELEMETRY_EMPTY', `Empty telemetry file: ${sourceLabel}`);
   }
   return result;
 }
 
-async function readIntMetric(filePath) {
+async function readOptionalIntMetric(filePath, telemetryErrors) {
   try {
-    const raw = await fs.readFile(filePath, 'utf8');
-    const parsed = Number.parseInt(raw.trim(), 10);
-    return Number.isFinite(parsed) ? parsed : null;
+    const raw = (await fs.readFile(filePath, 'utf8')).trim();
+    if (!/^\d+$/.test(raw)) {
+      telemetryErrors.push(`Malformed integer in ${filePath}: "${raw}"`);
+      return { value: null, error: true };
+    }
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isSafeInteger(parsed)) {
+      telemetryErrors.push(`Out-of-range integer in ${filePath}`);
+      return { value: null, error: true };
+    }
+    return { value: parsed, error: false };
   } catch (err) {
-    if (err.code === 'ENOENT') return null;
-    throw err;
+    if (err.code !== 'ENOENT') {
+      telemetryErrors.push(`Unable to read ${filePath}: ${err.message}`);
+      return { value: null, error: true };
+    }
+    return { value: null, error: false };
   }
 }
 
+/**
+ * Reads hierarchical cgroups v2 counters from the phase cgroup directory BEFORE
+ * cleanupJobCgroup removes it.
+ *
+ * Required event counters (missing/malformed -> oomKilled/pidsLimitHit remain null, telemetryFailed=true):
+ * - memory.events: `oom`, `oom_kill` (`oom_group_kill`, `low`, `high`, `max` optional for kernel compatibility)
+ * - pids.events: `max`
+ *
+ * Optional telemetry metrics (ENOENT yields null without failure; malformed/unreadable sets telemetryFailed=true):
+ * - memory.peak, memory.current, pids.current, cpu.stat
+ */
 async function readCgroupTelemetry(jobCgroupDir) {
-  const telemetry = {
-    memoryPeakBytes: null,
-    memoryEvents: { low: 0, high: 0, max: 0, oom: 0, oom_kill: 0, oom_group_kill: 0 },
-    pidsEvents: { max: 0 },
-    oomKilled: false,
-    pidsLimitHit: false,
-  };
+  const telemetryErrors = [];
 
   if (!jobCgroupDir) {
-    return telemetry;
+    return {
+      memoryPeakBytes: null,
+      memoryCurrentBytes: null,
+      memoryEvents: null,
+      pidsEvents: null,
+      pidsCurrent: null,
+      cpuStat: null,
+      oomKilled: null,
+      pidsLimitHit: null,
+      telemetryFailed: true,
+      telemetryErrors: ['Missing jobCgroupDir'],
+    };
   }
 
-  telemetry.memoryPeakBytes = await readIntMetric(path.join(jobCgroupDir, 'memory.peak')).catch(() => null);
+  const memPeakRes = await readOptionalIntMetric(
+    path.join(jobCgroupDir, 'memory.peak'),
+    telemetryErrors
+  );
+  const memCurrRes = await readOptionalIntMetric(
+    path.join(jobCgroupDir, 'memory.current'),
+    telemetryErrors
+  );
+  const pidsCurrRes = await readOptionalIntMetric(
+    path.join(jobCgroupDir, 'pids.current'),
+    telemetryErrors
+  );
 
+  let memoryEvents = null;
+  let oomKilled = null;
+  let memEventsFailed = false;
   try {
-    const memEventsRaw = await fs.readFile(path.join(jobCgroupDir, 'memory.events'), 'utf8');
-    const parsedMem = parseKeyValueMetrics(memEventsRaw);
-    telemetry.memoryEvents = { ...telemetry.memoryEvents, ...parsedMem };
-  } catch {
-    // ignore if unavailable
+    const memEventsPath = path.join(jobCgroupDir, 'memory.events');
+    const memEventsRaw = await fs.readFile(memEventsPath, 'utf8');
+    const parsedMem = parseKeyValueMetrics(memEventsRaw, memEventsPath);
+    const missingMemKeys = ['oom', 'oom_kill'].filter(
+      (k) => !Object.prototype.hasOwnProperty.call(parsedMem, k)
+    );
+    if (missingMemKeys.length > 0) {
+      throw new CgroupError(
+        'CGROUP_TELEMETRY_MISSING_KEY',
+        `Missing required memory.events key(s): ${missingMemKeys.join(', ')}`
+      );
+    }
+    memoryEvents = { ...parsedMem };
+    oomKilled =
+      memoryEvents.oom_kill > 0 ||
+      (memoryEvents.oom_group_kill ?? 0) > 0 ||
+      memoryEvents.oom > 0;
+  } catch (err) {
+    memEventsFailed = true;
+    memoryEvents = null;
+    oomKilled = null;
+    telemetryErrors.push(`memory.events unavailable: ${err.message}`);
   }
 
+  let pidsEvents = null;
+  let pidsLimitHit = null;
+  let pidsEventsFailed = false;
   try {
-    const pidsEventsRaw = await fs.readFile(path.join(jobCgroupDir, 'pids.events'), 'utf8');
-    const parsedPids = parseKeyValueMetrics(pidsEventsRaw);
-    telemetry.pidsEvents = { ...telemetry.pidsEvents, ...parsedPids };
-  } catch {
-    // ignore if unavailable
+    const pidsEventsPath = path.join(jobCgroupDir, 'pids.events');
+    const pidsEventsRaw = await fs.readFile(pidsEventsPath, 'utf8');
+    const parsedPids = parseKeyValueMetrics(pidsEventsRaw, pidsEventsPath);
+    if (!Object.prototype.hasOwnProperty.call(parsedPids, 'max')) {
+      throw new CgroupError(
+        'CGROUP_TELEMETRY_MISSING_KEY',
+        'Missing required pids.events key: max'
+      );
+    }
+    pidsEvents = { ...parsedPids };
+    pidsLimitHit = pidsEvents.max > 0;
+  } catch (err) {
+    pidsEventsFailed = true;
+    pidsEvents = null;
+    pidsLimitHit = null;
+    telemetryErrors.push(`pids.events unavailable: ${err.message}`);
   }
 
-  telemetry.oomKilled =
-    telemetry.memoryEvents.oom_kill > 0 ||
-    telemetry.memoryEvents.oom_group_kill > 0 ||
-    telemetry.memoryEvents.oom > 0;
-  telemetry.pidsLimitHit = telemetry.pidsEvents.max > 0;
+  let cpuStat = null;
+  try {
+    const cpuStatPath = path.join(jobCgroupDir, 'cpu.stat');
+    const cpuRaw = await fs.readFile(cpuStatPath, 'utf8');
+    const parsedCpu = parseKeyValueMetrics(cpuRaw, cpuStatPath);
+    cpuStat = {
+      usageUsec: parsedCpu.usage_usec ?? null,
+      userUsec: parsedCpu.user_usec ?? null,
+      systemUsec: parsedCpu.system_usec ?? null,
+      nrPeriods: parsedCpu.nr_periods ?? null,
+      nrThrottled: parsedCpu.nr_throttled ?? null,
+      throttledUsec: parsedCpu.throttled_usec ?? null,
+    };
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      telemetryErrors.push(`cpu.stat unavailable: ${err.message}`);
+    }
+  }
 
-  return telemetry;
+  const telemetryFailed =
+    memEventsFailed ||
+    pidsEventsFailed ||
+    memPeakRes.error ||
+    memCurrRes.error ||
+    pidsCurrRes.error ||
+    telemetryErrors.length > 0;
+
+  return {
+    memoryPeakBytes: memPeakRes.value,
+    memoryCurrentBytes: memCurrRes.value,
+    memoryEvents,
+    pidsEvents,
+    pidsCurrent: pidsCurrRes.value,
+    cpuStat,
+    oomKilled,
+    pidsLimitHit,
+    telemetryFailed,
+    telemetryErrors,
+  };
 }
 
 module.exports = {
@@ -667,10 +922,12 @@ module.exports = {
   detectCgroupV2Mount,
   readSelfCgroupRelPath,
   verifyControllers,
+  readPids,
   resolveBaseCgroupDir,
   prepareJobsCgroupParent,
   createJobCgroup,
   killCgroupProcesses,
   cleanupJobCgroup,
+  verifyJobCgroupsRemoved,
   readCgroupTelemetry,
 };

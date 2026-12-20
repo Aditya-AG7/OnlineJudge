@@ -49,6 +49,12 @@ cleanup_all() {
 }
 trap cleanup_all EXIT
 
+# Integration smoke test (Linux + nsjail + production rootfs/toolchains required).
+if [ "$(uname -s)" != "Linux" ]; then
+  echo "UNSUPPORTED_ENVIRONMENT: rootfs-smoke-test.sh requires Linux" >&2
+  exit 1
+fi
+
 run_in_sandbox() {
   local lang="$1"
   local build_mode="$2" # "rw", "ro", or "none"
@@ -63,6 +69,7 @@ run_in_sandbox() {
   local args=(
     --really_quiet
     --mode o
+    --disable_proc
     --user 65534:65534:1
     --group 65534:65534:1
     --chroot "$rootfs"
@@ -84,6 +91,10 @@ run_in_sandbox() {
     --bindmount_ro "$src_dir:/sandbox/src"
     --tmpfsmount /sandbox/tmp
   )
+
+  if [ "$lang" = "java" ]; then
+    args+=(--env LD_LIBRARY_PATH=/opt/toolchain/lib)
+  fi
 
   if [ "$build_mode" = "rw" ]; then
     args+=(--bindmount "$build_dir:/sandbox/build")
@@ -157,7 +168,7 @@ test_workspace_permissions() {
   m_build="$(stat -c '%a' "$JOBS_DIR/$job_id/build")"
   m_meta="$(stat -c '%a' "$JOBS_DIR/$job_id/meta")"
 
-  if [ "$m_job" != "700" ] || [ "$m_src" != "755" ] || [ "$m_file" != "644" ] || [ "$m_build" != "733" ] || [ "$m_meta" != "700" ]; then
+  if [ "$m_job" != "711" ] || [ "$m_src" != "755" ] || [ "$m_file" != "644" ] || [ "$m_build" != "733" ] || [ "$m_meta" != "700" ]; then
     fail "$name" "unexpected modes job=$m_job src=$m_src file=$m_file build=$m_build meta=$m_meta"
     return
   fi

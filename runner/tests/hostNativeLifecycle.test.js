@@ -504,3 +504,86 @@ test('Persistent cleanup-failure state survives restarts/release swaps, rejects 
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('verifyRunnerStartupEnvironment marks cleanupFailed=true and persists state when first cgroup or first workspace cleanup fails', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-startup-firstfail-'));
+  const jobsRoot = path.join(tmpRoot, 'jobs');
+  const cgRoot = path.join(tmpRoot, 'cgroup');
+  const mountsPath = path.join(tmpRoot, 'mounts');
+  const selfCgroupPath = path.join(tmpRoot, 'self_cgroup');
+  const stateDirCg = path.join(tmpRoot, 'state-cg');
+  const stateDirWs = path.join(tmpRoot, 'state-ws');
+  const stateDirErr = path.join(tmpRoot, 'state-file-blocker');
+
+  try {
+    await fs.mkdir(path.join(cgRoot, 'oj-daemon'), { recursive: true });
+    await fs.mkdir(path.join(cgRoot, 'oj-jobs', 'job-residual-1'), { recursive: true });
+    await fs.writeFile(path.join(cgRoot, 'cgroup.controllers'), 'cpu memory pids\n', 'utf8');
+    await fs.writeFile(path.join(cgRoot, 'cgroup.subtree_control'), '+cpu +memory +pids\n', 'utf8');
+    await fs.writeFile(path.join(cgRoot, 'cgroup.procs'), '', 'utf8');
+    await fs.writeFile(path.join(cgRoot, 'oj-jobs', 'cgroup.controllers'), 'cpu memory pids\n', 'utf8');
+    await fs.writeFile(path.join(cgRoot, 'oj-jobs', 'cgroup.subtree_control'), '+cpu +memory +pids\n', 'utf8');
+    await fs.writeFile(mountsPath, `cgroup2 ${cgRoot} cgroup2 rw,relatime 0 0\n`, 'utf8');
+    await fs.writeFile(selfCgroupPath, '0::/\n', 'utf8');
+    await fs.mkdir(jobsRoot, { recursive: true });
+
+    const cgOpts = { profile: 'local', cgroupRoot: cgRoot, mountsPath, selfCgroupPath, disableCache: true };
+
+    // 1. First cgroup cleanup fails (cleanedCgroups === 0) -> cleanupFailed=true & persisted cleanly
+    const cgFailRes = await verifyRunnerStartupEnvironment({
+      jobsRoot,
+      cgroupOptions: cgOpts,
+      stateOptions: { stateDir: stateDirCg },
+      persistOnFailure: true,
+      cleanupJobCgroup: async () => {
+        throw new Error('CGROUP_RMDIR_FAILED: first cgroup busy');
+      },
+    });
+    assert.equal(cgFailRes.verified, false);
+    assert.equal(cgFailRes.cleanupFailed, true);
+    assert.equal(cgFailRes.persistentCleanupFailed, true);
+    assert.equal(cgFailRes.cleanedCgroups, 0);
+    const cgPersisted = await readCleanupFailureState({ stateDir: stateDirCg });
+    assert.equal(cgPersisted.cleanupFailed, true);
+    assert.equal(cgPersisted.record.source, 'startup');
+
+    // 2. First workspace cleanup fails (cleanedWorkspaces === 0) -> cleanupFailed=true & persisted cleanly
+    await fs.rm(path.join(cgRoot, 'oj-jobs', 'job-residual-1'), { recursive: true, force: true });
+    await fs.mkdir(path.join(jobsRoot, 'job-residual-ws-1'), { recursive: true });
+    const wsFailRes = await verifyRunnerStartupEnvironment({
+      jobsRoot,
+      cgroupOptions: cgOpts,
+      stateOptions: { stateDir: stateDirWs },
+      persistOnFailure: true,
+      cleanupJobWorkspace: async () => {
+        throw new Error('EACCES: first workspace locked');
+      },
+    });
+    assert.equal(wsFailRes.verified, false);
+    assert.equal(wsFailRes.cleanupFailed, true);
+    assert.equal(wsFailRes.persistentCleanupFailed, true);
+    assert.equal(wsFailRes.cleanedWorkspaces, 0);
+    const wsPersisted = await readCleanupFailureState({ stateDir: stateDirWs });
+    assert.equal(wsPersisted.cleanupFailed, true);
+
+    // 3. Persistence write fails during first cleanup failure -> fails closed (cleanupFailed=true) with persistentCleanupFailed=false
+    const writeErrRes = await verifyRunnerStartupEnvironment({
+      jobsRoot,
+      cgroupOptions: cgOpts,
+      stateOptions: { stateDir: stateDirErr },
+      persistOnFailure: true,
+      cleanupJobWorkspace: async () => {
+        throw new Error('EACCES: first workspace locked');
+      },
+      persistCleanupFailureState: async () => {
+        throw new Error('ENOSPC: unable to write state file');
+      },
+    });
+    assert.equal(writeErrRes.verified, false);
+    assert.equal(writeErrRes.cleanupFailed, true);
+    assert.equal(writeErrRes.persistentCleanupFailed, false);
+    assert.match(writeErrRes.stateWriteError, /ENOSPC/);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

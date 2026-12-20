@@ -1,7 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const { LANGUAGES, SUPPORTED_LANGUAGES } = require('../src/languages');
 const { getExecutionLimits, getCompileLimits } = require('../src/resourceLimits');
+const { validateRunRequest, validateEvaluateRequest } = require('../src/validation');
 const {
   buildNsjailArgs,
   runWithMonotonicDeadline,
@@ -133,4 +135,100 @@ test('runWithMonotonicDeadline enforces combined stdout+stderr limit in bytes ra
   assert.equal(res.outputLimitExceeded, true);
   assert.equal(res.timedOut, false);
   assert.ok(res.outputBytes <= 1024, `outputBytes=${res.outputBytes}`);
+});
+
+test('buildNsjailArgs emits --disable_proc once and sets Java LD_LIBRARY_PATH cleanly across all languages', () => {
+  for (const lang of SUPPORTED_LANGUAGES) {
+    const cfg = LANGUAGES[lang];
+    const phases = cfg.requiresCompile ? ['compile', 'execute'] : ['execute'];
+
+    for (const phase of phases) {
+      const args = buildNsjailArgs({
+        language: lang,
+        phase,
+        command: phase === 'compile' ? cfg.compileCommand : cfg.executeCommand,
+        srcDir: '/opt/onlinejudge/jobs/j1/src',
+        buildDir: '/opt/onlinejudge/jobs/j1/build',
+        buildMode: phase === 'compile' ? 'rw' : cfg.executeBuildMode,
+        jobCgroupDir: `/sys/fs/cgroup/oj-jobs/j1-${phase}`,
+        limits: phase === 'compile' ? getCompileLimits() : getExecutionLimits(lang),
+      });
+
+      const disableProcCount = args.filter((a) => a === '--disable_proc').length;
+      assert.equal(
+        disableProcCount,
+        1,
+        `${lang}/${phase} must include --disable_proc exactly once`
+      );
+
+      const modeIdx = args.indexOf('--mode');
+      const userIdx = args.indexOf('--user');
+      assert.ok(modeIdx >= 0 && userIdx > modeIdx);
+      assert.equal(args[modeIdx + 1], 'o');
+      assert.equal(args[modeIdx + 2], '--disable_proc');
+
+      const ldLibIdx = args.findIndex(
+        (a, idx) => idx > 0 && args[idx - 1] === '--env' && a.startsWith('LD_LIBRARY_PATH=')
+      );
+      if (lang === 'java') {
+        assert.ok(ldLibIdx > 0, `java/${phase} must define LD_LIBRARY_PATH`);
+        assert.equal(args[ldLibIdx], 'LD_LIBRARY_PATH=/opt/toolchain/lib');
+      } else {
+        assert.equal(ldLibIdx, -1, `${lang}/${phase} must not define LD_LIBRARY_PATH`);
+      }
+
+      // HTTP validation must never pass user-controlled environment fields into execution
+      const parsedRun = validateRunRequest({
+        language: lang,
+        source_code: 'code',
+        env: { LD_PRELOAD: '/tmp/evil.so' },
+        extraEnv: ['LD_LIBRARY_PATH=/tmp/evil'],
+      });
+      assert.equal(Object.prototype.hasOwnProperty.call(parsedRun, 'env'), false);
+      assert.equal(Object.prototype.hasOwnProperty.call(parsedRun, 'extraEnv'), false);
+
+      const parsedEval = validateEvaluateRequest({
+        language: lang,
+        source_code: 'code',
+        test_cases: [{ id: 't1', input: '', expected_output: '' }],
+        env: { LD_PRELOAD: '/tmp/evil.so' },
+        extraEnv: ['LD_AUDIT=/tmp/evil.so'],
+      });
+      assert.equal(Object.prototype.hasOwnProperty.call(parsedEval, 'env'), false);
+      assert.equal(Object.prototype.hasOwnProperty.call(parsedEval, 'extraEnv'), false);
+    }
+  }
+});
+
+test('buildNsjailArgs rejects loader and core sandbox environment overrides via extraEnv', () => {
+  const limits = getExecutionLimits('java');
+  const forbiddenOverrides = [
+    { LD_LIBRARY_PATH: '/tmp/hijack' },
+    { LD_PRELOAD: '/sandbox/build/evil.so' },
+    { LD_AUDIT: '/sandbox/build/audit.so' },
+    { ld_preload: '/sandbox/build/lower.so' },
+    { PATH: '/tmp' },
+    { HOME: '/tmp' },
+    { TMPDIR: '/tmp' },
+    { TEMP: '/tmp' },
+    { TMP: '/tmp' },
+  ];
+
+  for (const extraEnv of forbiddenOverrides) {
+    assert.throws(
+      () =>
+        buildNsjailArgs({
+          language: 'java',
+          phase: 'execute',
+          command: LANGUAGES.java.executeCommand,
+          srcDir: '/opt/onlinejudge/jobs/j1/src',
+          buildDir: '/opt/onlinejudge/jobs/j1/build',
+          buildMode: 'ro',
+          jobCgroupDir: '/sys/fs/cgroup/oj-jobs/j1',
+          limits,
+          extraEnv,
+        }),
+      /Forbidden sandbox environment override/
+    );
+  }
 });

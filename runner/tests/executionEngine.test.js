@@ -6,8 +6,10 @@ const path = require('node:path');
 const {
   RESULT_STATUS,
   buildPhaseCgroupId,
+  isNsjailInternalFailure,
   classifyCompileResult,
   classifyExecutionResult,
+  formatRunOutcome,
   executeJob,
 } = require('../src/executionEngine');
 
@@ -303,5 +305,245 @@ test('executeJob discardOutputsAfterComparison preserves full lossless compariso
     assert.ok(Buffer.byteLength(res.executions[1].stderr, 'utf8') <= 8 * 1024);
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('classifyCompileResult and classifyExecutionResult fail closed on unreadable cgroup telemetry', () => {
+  const brokenTelemetry = { oomKilled: null, pidsLimitHit: null, telemetryFailed: true };
+
+  // Exit 0 must NOT classify as Success when telemetry failed
+  const compileZeroFailed = classifyCompileResult({
+    exitCode: 0,
+    signal: null,
+    stderr: '',
+    timedOut: false,
+    outputLimitExceeded: false,
+    cgroupTelemetry: brokenTelemetry,
+  });
+  assert.equal(compileZeroFailed.status, RESULT_STATUS.INTERNAL_ERROR);
+  assert.equal(compileZeroFailed.error.code, 'CGROUP_TELEMETRY_FAILED');
+
+  const execZeroFailed = classifyExecutionResult({
+    exitCode: 0,
+    signal: null,
+    stderr: '',
+    timedOut: false,
+    outputLimitExceeded: false,
+    cgroupTelemetry: brokenTelemetry,
+  });
+  assert.equal(execZeroFailed.status, RESULT_STATUS.INTERNAL_ERROR);
+  assert.equal(execZeroFailed.error.code, 'CGROUP_TELEMETRY_FAILED');
+
+  // SIGKILL/137 must NOT masquerade as ordinary RuntimeError when oomKilled cannot be confirmed
+  const execSigkillFailed = classifyExecutionResult({
+    exitCode: 137,
+    signal: null,
+    stderr: '',
+    timedOut: false,
+    outputLimitExceeded: false,
+    cgroupTelemetry: { oomKilled: null, pidsLimitHit: false, telemetryFailed: false },
+  });
+  assert.equal(execSigkillFailed.status, RESULT_STATUS.INTERNAL_ERROR);
+  assert.equal(execSigkillFailed.error.code, 'CGROUP_TELEMETRY_FAILED');
+});
+
+test('executeJob unconditionally verifies cgroup removal before workspace cleanup and detects hashed 64-char phase cgroups', async () => {
+  // 1. formatRunOutcome preserves nullable oomKilled telemetry (true, false, null, undefined -> null)
+  const trueOut = formatRunOutcome(
+    { exitCode: 137, signal: null, stdout: '', stderr: '', outputBytes: 0, outputLimitExceeded: false, timedOut: false, durationMs: 12, cgroupTelemetry: { oomKilled: true, memoryPeakBytes: 1024 } },
+    { status: RESULT_STATUS.MEMORY_LIMIT_EXCEEDED, error: null }
+  );
+  assert.equal(trueOut.oomKilled, true);
+
+  const falseOut = formatRunOutcome(
+    { exitCode: 0, signal: null, stdout: 'ok', stderr: '', outputBytes: 2, outputLimitExceeded: false, timedOut: false, durationMs: 10, cgroupTelemetry: { oomKilled: false, memoryPeakBytes: 1024 } },
+    { status: RESULT_STATUS.SUCCESS, error: null }
+  );
+  assert.equal(falseOut.oomKilled, false);
+
+  const nullOut = formatRunOutcome(
+    { exitCode: 0, signal: null, stdout: '', stderr: '', outputBytes: 0, outputLimitExceeded: false, timedOut: false, durationMs: 10, cgroupTelemetry: { oomKilled: null, telemetryFailed: true, memoryPeakBytes: null } },
+    { status: RESULT_STATUS.INTERNAL_ERROR, error: { code: 'CGROUP_TELEMETRY_FAILED', message: 'failed' } }
+  );
+  assert.equal(nullOut.oomKilled, null);
+
+  const missingOut = formatRunOutcome(
+    { exitCode: 0, signal: null, stdout: '', stderr: '', outputBytes: 0, outputLimitExceeded: false, timedOut: false, durationMs: 10 },
+    { status: RESULT_STATUS.INTERNAL_ERROR, error: null }
+  );
+  assert.equal(missingOut.oomKilled, null);
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-engine-cgverify-'));
+  const jobsRoot = path.join(tmpDir, 'jobs');
+  const cgRoot = path.join(tmpDir, 'cgroup');
+  const serviceRel = '/system.slice/onlinejudge-runner.service';
+  const serviceDir = path.join(cgRoot, 'system.slice', 'onlinejudge-runner.service');
+  const jobsParent = path.join(serviceDir, 'oj-jobs');
+  const mountsFile = path.join(tmpDir, 'mounts');
+  const selfCgFile = path.join(tmpDir, 'self_cgroup');
+
+  try {
+    await fs.mkdir(jobsParent, { recursive: true });
+    await fs.writeFile(path.join(serviceDir, 'cgroup.controllers'), 'cpu memory pids\n', 'utf8');
+    await fs.writeFile(path.join(serviceDir, 'cgroup.subtree_control'), '+cpu +memory +pids\n', 'utf8');
+    await fs.writeFile(mountsFile, `cgroup2 ${cgRoot} cgroup2 rw,relatime 0 0\n`, 'utf8');
+    await fs.writeFile(selfCgFile, `0::${serviceRel}\n`, 'utf8');
+    const cgOpts = {
+      profile: 'ec2',
+      cgroupRoot: cgRoot,
+      servicePath: serviceRel,
+      mountsPath: mountsFile,
+      selfCgroupPath: selfCgFile,
+      disableCache: true,
+    };
+
+    // 2. 64-char jobId uses hashed phase cgroup IDs; lingering empty hashed cgroup blocks cleanup and preserves workspace
+    const longJobId = 'j'.repeat(64);
+    const compilePhaseId = buildPhaseCgroupId(longJobId, 'compile');
+    const execPhaseId = buildPhaseCgroupId(longJobId, 'tc-0');
+    const seenPhaseIds = [];
+    const resEmpty = await executeJob(
+      {
+        jobId: longJobId,
+        language: 'c',
+        sourceCode: 'int main(){return 0;}',
+        testCases: [{ id: 't1', stdin: '' }],
+        workspaceOptions: { jobsRoot },
+        cgroupOptions: cgOpts,
+      },
+      {
+        runSandboxedJob: async ({ jobId: phaseId, phase, buildDir }) => {
+          seenPhaseIds.push(phaseId);
+          if (phase === 'compile') {
+            await fs.writeFile(path.join(buildDir, 'main'), 'bin', 'utf8');
+            const leftoverCompileCg = path.join(jobsParent, phaseId);
+            await fs.mkdir(leftoverCompileCg, { recursive: true });
+            await fs.writeFile(path.join(leftoverCompileCg, 'cgroup.procs'), '', 'utf8');
+          }
+          return {
+            exitCode: 0,
+            signal: null,
+            stdout: '1\n',
+            stderr: '',
+            outputBytes: 2,
+            outputLimitExceeded: false,
+            timedOut: false,
+            durationMs: 5,
+            cgroupTelemetry: { oomKilled: false, pidsLimitHit: false, telemetryFailed: false, memoryPeakBytes: 1024 },
+          };
+        },
+      }
+    );
+    assert.deepEqual(seenPhaseIds, [compilePhaseId, execPhaseId]);
+    assert.equal(resEmpty.cleanupFailed, true);
+    assert.equal(resEmpty.status, RESULT_STATUS.INTERNAL_ERROR);
+    // Workspace must remain preserved for operator inspection!
+    await fs.access(path.join(jobsRoot, longJobId));
+    await fs.rm(path.join(jobsRoot, longJobId), { recursive: true, force: true });
+    await fs.rm(path.join(jobsParent, compilePhaseId), { recursive: true, force: true });
+
+    // 3. Residual populated cgroup preserves workspace and fails closed
+    const resPop = await executeJob(
+      {
+        jobId: 'engine-pop-cg',
+        language: 'python',
+        sourceCode: 'print(1)',
+        testCases: [{ id: 't1', stdin: '' }],
+        workspaceOptions: { jobsRoot },
+        cgroupOptions: cgOpts,
+      },
+      {
+        runSandboxedJob: async ({ jobId: phaseId }) => {
+          const popCg = path.join(jobsParent, phaseId);
+          await fs.mkdir(popCg, { recursive: true });
+          await fs.writeFile(path.join(popCg, 'cgroup.procs'), '9999\n', 'utf8');
+          return {
+            exitCode: 0, signal: null, stdout: '1\n', stderr: '', outputBytes: 2,
+            outputLimitExceeded: false, timedOut: false, durationMs: 5,
+            cgroupTelemetry: { oomKilled: false, pidsLimitHit: false, telemetryFailed: false, memoryPeakBytes: 1024 },
+          };
+        },
+      }
+    );
+    assert.equal(resPop.cleanupFailed, true);
+    assert.equal(resPop.status, RESULT_STATUS.INTERNAL_ERROR);
+    await fs.access(path.join(jobsRoot, 'engine-pop-cg'));
+    await fs.rm(path.join(jobsRoot, 'engine-pop-cg'), { recursive: true, force: true });
+    await fs.rm(path.join(jobsParent, 'engine-pop-cg-tc-0'), { recursive: true, force: true });
+
+    // 4. Unreadable/malformed cgroup state preserves workspace and fails closed
+    await fs.mkdir(path.join(jobsParent, 'engine-badcg-tc-0'), { recursive: true });
+    await fs.writeFile(path.join(jobsParent, 'engine-badcg-tc-0', 'cgroup.procs'), 'corrupt\n', 'utf8');
+    const resBadCg = await executeJob(
+      {
+        jobId: 'engine-badcg',
+        language: 'python',
+        sourceCode: 'print(1)',
+        testCases: [{ id: 't1', stdin: '' }],
+        workspaceOptions: { jobsRoot },
+        cgroupOptions: cgOpts,
+      },
+      {
+        runSandboxedJob: async () => ({
+          exitCode: 0, signal: null, stdout: '1\n', stderr: '', outputBytes: 2,
+          outputLimitExceeded: false, timedOut: false, durationMs: 5,
+          cgroupTelemetry: { oomKilled: false, pidsLimitHit: false, telemetryFailed: false, memoryPeakBytes: 1024 },
+        }),
+      }
+    );
+    assert.equal(resBadCg.cleanupFailed, true);
+    assert.equal(resBadCg.status, RESULT_STATUS.INTERNAL_ERROR);
+    await fs.access(path.join(jobsRoot, 'engine-badcg'));
+    await fs.rm(path.join(jobsRoot, 'engine-badcg'), { recursive: true, force: true });
+    await fs.rm(path.join(jobsParent, 'engine-badcg-tc-0'), { recursive: true, force: true });
+
+    // 5. Clean cgroups allow workspace deletion without permission escalation -> cleanupFailed=false, status=Success
+    const resClean = await executeJob(
+      {
+        jobId: 'engine-clean-ok',
+        language: 'python',
+        sourceCode: 'print(1)',
+        testCases: [{ id: 't1', stdin: '' }],
+        workspaceOptions: { jobsRoot },
+        cgroupOptions: cgOpts,
+      },
+      {
+        runSandboxedJob: async () => ({
+          exitCode: 0, signal: null, stdout: '1\n', stderr: '', outputBytes: 2,
+          outputLimitExceeded: false, timedOut: false, durationMs: 5,
+          cgroupTelemetry: { oomKilled: false, pidsLimitHit: false, telemetryFailed: false, memoryPeakBytes: 1024 },
+        }),
+      }
+    );
+    assert.equal(resClean.cleanupFailed, false);
+    assert.equal(resClean.status, RESULT_STATUS.SUCCESS);
+    assert.equal(resClean.executions[0].oomKilled, false);
+    await assert.rejects(fs.access(path.join(jobsRoot, 'engine-clean-ok')), { code: 'ENOENT' });
+
+    // 6. Failed partial workspace cleanup (WORKSPACE_CLEANUP_FAILED) latches cleanupFailed=true even before workspaceCreated=true
+    const partialFailRes = await executeJob(
+      {
+        jobId: 'engine-partial-ws-fail',
+        language: 'python',
+        sourceCode: 'print(1)',
+        testCases: [{ id: 't1', stdin: '' }],
+        workspaceOptions: { jobsRoot },
+      },
+      {
+        createJobWorkspace: async () => {
+          const e = new Error('Partial workspace cleanup failed');
+          e.code = 'WORKSPACE_CLEANUP_FAILED';
+          throw e;
+        },
+        runSandboxedJob: async () => {
+          throw new Error('Should not run sandbox');
+        },
+      }
+    );
+    assert.equal(partialFailRes.cleanupFailed, true);
+    assert.equal(partialFailRes.status, RESULT_STATUS.INTERNAL_ERROR);
+    assert.equal(partialFailRes.error.code, 'WORKSPACE_CLEANUP_FAILED');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

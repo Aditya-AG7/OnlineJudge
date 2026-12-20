@@ -40,42 +40,94 @@ run_node_check() {
   return 0
 }
 
-# 1. Verify Seccomp filtering is active inside the sandbox (/proc/self/status Seccomp: 2)
+# Integration smoke test (Linux + real namespaces, Kafel seccomp, and cgroups v2 required).
+if [ "$(uname -s)" != "Linux" ]; then
+  echo "UNSUPPORTED_ENVIRONMENT: seccomp-smoke-test.sh requires Linux namespaces and cgroups v2" >&2
+  exit 1
+fi
+
+# 1. Verify Seccomp, UID/GID 65534, zero caps, NoNewPrivs, and cgroup limits via host-side inspection
 test_seccomp_active() {
   local job_id="seccomp-active-$$"
   CREATED_JOBS+=("$job_id")
-  run_node_check "Seccomp filter mode active inside sandbox" -e '
+  run_node_check "Host-side inspection confirms Seccomp:2, UID/GID 65534, CapEff:0, NoNewPrivs:1, and cgroup limits" -e '
+    const fs = require("node:fs/promises");
+    const path = require("node:path");
     const { createJobWorkspace, cleanupJobWorkspace } = require(process.argv[1]);
-    const { runSandboxedJob } = require(process.argv[2]);
+    const { createJobCgroup, cleanupJobCgroup } = require(process.argv[2]);
+    const { getExecutionLimits } = require(process.argv[3]);
+    const { buildNsjailArgs, runWithMonotonicDeadline } = require(process.argv[4]);
     (async () => {
-      const jobId = process.argv[3];
-      const code = [
-        "with open(\"/proc/self/status\") as f:",
-        "    for line in f:",
-        "        if line.startswith(\"Seccomp\"):",
-        "            print(line.strip())",
-      ].join("\n") + "\n";
-      const ws = await createJobWorkspace(jobId, { "sec.py": code });
+      const jobId = process.argv[5];
+      const ws = await createJobWorkspace(jobId, { "wait.py": "import time\ntime.sleep(3)\n" });
+      const { jobCgroupDir } = await createJobCgroup(jobId);
+      const limits = getExecutionLimits("python", { deadlineMs: 5000 });
+      const args = buildNsjailArgs({
+        language: "python",
+        phase: "execute",
+        command: ["/opt/toolchain/bin/python3", "/sandbox/src/wait.py"],
+        srcDir: ws.srcDir,
+        buildMode: "none",
+        jobCgroupDir,
+        limits,
+      });
+
+      const ac = new AbortController();
+      const runPromise = runWithMonotonicDeadline({
+        args,
+        deadlineMs: limits.deadlineMs,
+        jobCgroupDir,
+        abortSignal: ac.signal,
+      });
+
+      let verified = false;
       try {
-        const res = await runSandboxedJob({
-          jobId,
-          language: "python",
-          phase: "execute",
-          command: ["/opt/toolchain/bin/python3", "/sandbox/src/sec.py"],
-          srcDir: ws.srcDir,
-          buildMode: "none",
-        });
-        if (res.exitCode !== 0) throw new Error(`rc=${res.exitCode} err=${res.stderr}`);
-        if (!/^Seccomp:\s*2$/m.test(res.stdout)) throw new Error(`Expected Seccomp: 2, got:\n${res.stdout}`);
-        if (!/^Seccomp_filters:\s*[1-9]\d*$/m.test(res.stdout)) throw new Error(`Expected Seccomp_filters >= 1, got:\n${res.stdout}`);
+        const deadline = Date.now() + 3500;
+        while (Date.now() < deadline) {
+          const entries = await fs.readdir(jobCgroupDir, { withFileTypes: true }).catch(() => []);
+          const child = entries.find((e) => e.isDirectory() && e.name.startsWith("NSJAIL."));
+          if (child) {
+            const childDir = path.join(jobCgroupDir, child.name);
+            const procsRaw = await fs.readFile(path.join(childDir, "cgroup.procs"), "utf8").catch(() => "");
+            const pid = procsRaw.trim().split(/\s+/).find((t) => /^[1-9]\d*$/.test(t));
+            if (pid) {
+              const status = await fs.readFile(`/proc/${pid}/status`, "utf8").catch(() => "");
+              const cg = await fs.readFile(`/proc/${pid}/cgroup`, "utf8").catch(() => "");
+              const memMax = (await fs.readFile(path.join(childDir, "memory.max"), "utf8").catch(() => "")).trim();
+              const swapMax = (await fs.readFile(path.join(childDir, "memory.swap.max"), "utf8").catch(() => "")).trim();
+              const pidsMax = (await fs.readFile(path.join(childDir, "pids.max"), "utf8").catch(() => "")).trim();
+              const cpuMax = (await fs.readFile(path.join(childDir, "cpu.max"), "utf8").catch(() => "")).trim();
+
+              if (!/^Uid:\s+65534\s+65534\s+65534\s+65534$/m.test(status)) throw new Error(`Unexpected Uid in /proc/${pid}/status:\n${status}`);
+              if (!/^Gid:\s+65534\s+65534\s+65534\s+65534$/m.test(status)) throw new Error(`Unexpected Gid in /proc/${pid}/status:\n${status}`);
+              if (!/^CapEff:\s+0000000000000000$/m.test(status)) throw new Error(`Expected zero CapEff:\n${status}`);
+              if (!/^NoNewPrivs:\s+1$/m.test(status)) throw new Error(`Expected NoNewPrivs: 1:\n${status}`);
+              if (!/^Seccomp:\s+2$/m.test(status)) throw new Error(`Expected Seccomp: 2:\n${status}`);
+              if (!/^Seccomp_filters:\s+[1-9]\d*$/m.test(status)) throw new Error(`Expected Seccomp_filters >= 1:\n${status}`);
+              if (!cg.includes(jobId)) throw new Error(`Unexpected cgroup membership ${cg}`);
+              if (memMax !== String(limits.memoryBytes)) throw new Error(`Unexpected memory.max=${memMax}`);
+              if (swapMax !== "0") throw new Error(`Unexpected memory.swap.max=${swapMax}`);
+              if (pidsMax !== String(limits.pidsMax)) throw new Error(`Unexpected pids.max=${pidsMax}`);
+              if (!cpuMax.startsWith("1000000 ")) throw new Error(`Unexpected cpu.max=${cpuMax}`);
+
+              verified = true;
+              break;
+            }
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        if (!verified) throw new Error("Did not observe active sandbox PID for host-side seccomp/proc inspection");
       } finally {
+        ac.abort();
+        await runPromise.catch(() => {});
+        await cleanupJobCgroup(jobCgroupDir);
         await cleanupJobWorkspace(jobId);
       }
     })().catch((err) => {
       console.error(`${err.code || "ERROR"}: ${err.message}`);
       process.exit(1);
     });
-  ' "$RUNNER_DIR/src/workspace.js" "$RUNNER_DIR/src/sandboxRunner.js" "$job_id"
+  ' "$RUNNER_DIR/src/workspace.js" "$RUNNER_DIR/src/cgroups.js" "$RUNNER_DIR/src/resourceLimits.js" "$RUNNER_DIR/src/sandboxRunner.js" "$job_id"
 }
 
 # 2 & 3. C, C++, Java compilation and all 5 languages execution under seccomp policies

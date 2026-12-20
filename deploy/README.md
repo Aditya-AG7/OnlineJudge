@@ -1,41 +1,54 @@
 # Production Deployment & Operations Guide (`v1.0`)
 
-This guide prepares the **Online Judge** stack (`caddy` + `backend` + `runner`) for deployment on the provisioned Azure VM (`online-judge-server`, Ubuntu 24.04 LTS x86_64, ~836 MiB usable RAM, 2 GiB swap, host swappiness 10) alongside Vercel Hobby (frontend), MongoDB Atlas, and Google Gemini API.
+This guide prepares the **Online Judge** stack (`caddy` container + `backend` container + host-native `onlinejudge-runner.service`) for deployment on the provisioned Azure VM (`online-judge-server`, Ubuntu 24.04 LTS x86_64, ~836 MiB usable RAM, 2 GiB swap, host swappiness 10) alongside Vercel Hobby (frontend), MongoDB Atlas, and Google Gemini API.
 
 > [!WARNING]
-> **Baseline Resource Notice — Private Benchmarking Required Before Public Deployment**
-> - The baseline `docker-compose.prod.yml` intentionally removes unverified service-level `mem_limit` and `cpus` caps (a 320 MiB runner limit would break the Java sandbox's 512 MiB cgroup memory allowance) and preserves provisional V8 heap flags (`NODE_OPTIONS=--max-old-space-size=112` on `backend`, `--max-old-space-size=80` on `runner`).
-> - Removing outer Compose limits does **not** weaken per-sandbox nsjail/cgroup v2 limits (`resourceLimits.js`: 128–512 MiB memory, `swap=0`, CPU, PIDs, deadlines, output caps), single-job concurrency (`RUNNER_MAX_CONCURRENT_JOBS=1`), queue limits (`3`, `15000ms`), or evaluation budget (`180000ms`).
-> - **Do not assume 2 GiB of host swap guarantees successful Java compilation/execution.** While outer limits are unset, the 836 MiB host remains susceptible to host/container OOM if aggregate service memory exceeds available resources.
-> - **Public deployment is blocked** until Phase 11.1 private benchmarking measures actual memory/CPU consumption and establishes verified container-level resource limits.
+> **Baseline Resource Notice — Private Benchmarking & Security Gate Required Before Public Deployment**
+> - The baseline `docker-compose.prod.yml` intentionally removes unverified service-level `mem_limit` and `cpus` caps (a 320 MiB runner limit would break Java's 512 MiB sandbox cgroup allowance) and preserves provisional V8 heap flags (`NODE_OPTIONS=--max-old-space-size=112` on `backend`, `--max-old-space-size=80` on `runner`).
+> - Leaving outer service caps unset does **not** weaken per-sandbox nsjail/cgroup v2 limits (`resourceLimits.js`: 128–512 MiB memory, `swap=0`, CPU, PIDs, deadlines, output caps), single-job concurrency (`RUNNER_MAX_CONCURRENT_JOBS=1`), queue limits (`3`, `15000ms`), or evaluation budget (`180000ms`).
+> - **Do not assume 2 GiB of host swap guarantees successful Java compilation/execution.** On an 836 MiB host, aggregate memory across `caddy`, `backend`, `onlinejudge-runner.service`, and nested toolchains must be measured before public traffic is enabled.
+> - **Public deployment is blocked** until all mandatory Phase 11.1 security, benchmarking, and host-native verification blockers (listed in Section 8) are resolved.
 
 ---
 
 ## 1. Architecture, Proxy Trust & Runner Privileges
 
-| Component | Host | Exposed Public Ports | Internal Network & Trust |
+```text
+Frontend (Vercel Hobby)
+    |
+Caddy 2 container (proxy-net 172.30.240.10, ports 80/443)
+    |
+Express Backend container (proxy-net + onlinejudge-runner-net 172.30.241.2:5000)
+    |
+Dedicated Docker bridge (onlinejudge-runner-net, 172.30.241.0/29)
+    |
+Host-native systemd runner (onlinejudge-runner.service, 172.30.241.1:8080, User=oj-runner)
+    |
+nsjail execution sandboxes (UID/GID 65534, --disable_proc, per-job cgroups v2, Kafel seccomp)
+```
+
+| Component | Deployment Form | Exposed Public Ports | Internal Network & Trust |
 |---|---|---|---|
 | **Frontend (React + Vite)** | Vercel Hobby | HTTPS (Vercel edge) | Talks to `https://<API_DOMAIN>` (`VITE_API_URL`) |
-| **Caddy 2 (`caddy`)** | Azure VM | `80/tcp`, `443/tcp` | Fixed IP `CADDY_PROXY_IP` (`172.30.240.10`) on `proxy-net` -> `backend:5000` |
-| **Express API (`backend`)** | Azure VM | None | `proxy-net`, `runner-internal`; trusts **only** `TRUSTED_PROXY_IPS` (`172.30.240.10`) |
-| **Secure Runner (`runner`)** | Azure VM | None | `runner-internal` (`internal: true`, no internet/IMDS route) |
+| **Caddy 2 (`caddy`)** | Docker container (`docker-compose.prod.yml`) | `80/tcp`, `443/tcp` | Fixed IP `CADDY_PROXY_IP` (`172.30.240.10`) on `proxy-net` -> `backend:5000` |
+| **Express API (`backend`)** | Docker container (`docker-compose.prod.yml`) | None | `proxy-net`, `onlinejudge-runner-net` (`172.30.241.2`); trusts **only** `TRUSTED_PROXY_IPS` (`172.30.240.10`) |
+| **Secure Runner (`onlinejudge-runner.service`)** | Host-native `systemd` service (extracted from `RUNNER_IMAGE`) | None | Binds **only** `172.30.241.1:8080` (`onlinejudge-runner-net` bridge gateway); `CGROUP_PROFILE=ec2` |
+
+> [!NOTE]
+> **Obsolete Containerized Production Runner Architecture (Replaced in Phase 11.1.4C)**
+> Earlier drafts ran `runner` inside Docker Compose using `CGROUP_PROFILE=local`, `runner-internal`, and `mount -o remount,rw /sys/fs/cgroup`. Both GitHub-hosted Linux and Azure Docker block that remount (`mount: /sys/fs/cgroup: cannot remount cgroup read-write, is write-protected.`). Production now runs `runner` host-natively via `onlinejudge-runner.service` (`CGROUP_PROFILE=ec2`), while `docker-compose.yml` preserves `CGROUP_PROFILE=local` strictly for local development and `RUNNER_IMAGE` serves as a versioned **distribution artifact** extracted by `deploy/scripts/install-runner.sh` (never started as a production Compose service).
 
 ### Peer-Specific Proxy Trust & Subnet Collision Check
-- `backend` attaches to both `proxy-net` and `runner-internal`, so `trust proxy = 1` would allow peers on `runner-internal` or loopback to spoof `X-Forwarded-For`.
-- `docker-compose.prod.yml` assigns `proxy-net` a configurable private subnet (`PROXY_NET_SUBNET=172.30.240.0/28`), pins `caddy` to `CADDY_PROXY_IP=172.30.240.10`, and configures `backend` with `TRUSTED_PROXY_IPS=172.30.240.10`.
-- Before first startup on Ubuntu, confirm `PROXY_NET_SUBNET` does not collide with Azure VNet (`172.16.0.0/16`) or existing Docker bridges:
+- `backend` attaches to both `proxy-net` (`PROXY_NET_SUBNET=172.30.240.0/28`) and `onlinejudge-runner-net` (`172.30.241.0/29`), so `trust proxy = 1` would allow unintended peers to spoof `X-Forwarded-For`. `TRUSTED_PROXY_IPS=172.30.240.10` restricts trusted proxy headers exclusively to `caddy`.
+- Confirm neither `172.30.240.0/28` nor `172.30.241.0/29` collides with Azure VNet routes or existing Docker bridges:
   ```bash
   ip route
   docker network ls
   ```
 
-### Runner Privileges & Security Boundaries (Deferred to Phase 11.1 Runtime Verification)
-- `runner` retains `cap_add: [SYS_ADMIN]` and `cgroup: private`, drops `AUDIT_WRITE`, `MKNOD`, `NET_RAW`, and mounts its private cgroup namespace writable at boot (`mount -o remount,rw /sys/fs/cgroup && exec node server.js`).
-- **Required Linux mechanisms**:
-  - **Writable cgroups v2 & `cgroup: private`**: gives the runner container its own isolated `/sys/fs/cgroup` namespace so `cgroups.js` (`CGROUP_PROFILE=local`) can evacuate internal daemon PIDs to `oj-daemon` and enforce `cpu`/`memory`/`pids` controllers on per-job `oj-jobs` cgroups without touching host or `backend` cgroups.
-  - **Mount namespace & `CAP_SYS_ADMIN` / `SYS_CHROOT` / `SETUID` / `SETGID`**: required for `nsjail` to unshare namespaces, mount chroot/rootfs read-only, map `--user 65534:65534:1`, create `/sandbox/tmp`, and clean up job cgroups (`KILL`, `DAC_OVERRIDE`, `FOWNER`).
-  - **Docker default seccomp & AppArmor**: retained intact (neither `privileged: true`, `pid: host`, `network_mode: host`, `/var/run/docker.sock`, host-wide writable cgroups, `seccomp:unconfined`, nor `apparmor:unconfined` is added).
-- **Important**: The remount command and container sandbox behavior have **not** been executed on Linux in this environment (Docker Engine is unavailable on this Windows host); runtime verification is mandatory in Phase 11.1.
+### Runner Privileges & Security Boundaries (Private Verification vs. Public Gate)
+- **Systemd service identity**: `onlinejudge-runner.service` executes as unprivileged account `oj-runner:oj-runner` (never `root`, never in the `docker` group) with `Delegate=cpu memory pids`, `NoNewPrivileges=yes`, and restricted `CapabilityBoundingSet` / `AmbientCapabilities` (`CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL`) to support `nsjail` namespaces, UID/GID `65534` mapping, read-only rootfs/toolchain mounts, and job cgroup cleanup.
+- **Public blocker**: Retaining ambient `CAP_SYS_ADMIN` in an HTTP-facing Node.js process is approved **only** for private Azure verification with trusted inputs; full privilege separation is mandatory before public deployment (see Section 8).
 
 ---
 
@@ -43,11 +56,11 @@ This guide prepares the **Online Judge** stack (`caddy` + `backend` + `runner`) 
 
 | State | Mechanism | Meaning |
 |---|---|---|
-| **1. Process Liveness** | `GET /health` | Unauthenticated HTTP `200`; indicates Express process is up, not sandbox readiness. |
-| **2. Operational Health** | Compose `node src/healthcheck.js` -> `GET /api/v1/status` | Authenticated (reads `RUNNER_API_SECRET` from `process.env`, 3s timeout < 5s limit); passes iff `status === 'ok'`, `startup_cleanup_verified === true`, `cleanup_failed === false`, and valid schema. |
+| **1. Process Liveness** | `GET http://172.30.241.1:8080/health` | Unauthenticated HTTP `200`; indicates Express process is up, not sandbox readiness. |
+| **2. Operational Health** | `node /opt/onlinejudge/current/runner/src/healthcheck.js` -> `GET /api/v1/status` | Authenticated (reads `RUNNER_API_SECRET` from env, bound to `RUNNER_HOST=172.30.241.1`); passes iff `status === 'ok'`, `startup_cleanup_verified === true`, `cleanup_failed === false`, and valid schema. |
 | **3. Fresh Coordinated Startup** | Backend `verifyStartupRunnerState()` | Stricter check on backend boot requiring `jobs_started === 0` alongside operational health. |
-| **4. Temporary Execution Capacity** | `active_jobs > 0` / `accepting_jobs === false` / `cleanup_pending === true` | Runner stays **healthy** in Docker during legitimate running jobs or brief cleanup so Compose does not misclassify active work as unhealthy. |
-| **5. Latched Cleanup Failure** | `cleanup_failed === true` | Runner fails its Compose health check and `backend` latches `RUNNER_INTERVENTION_REQUIRED` until operator coordinated recovery. |
+| **4. Temporary Execution Capacity** | `active_jobs > 0` / `accepting_jobs === false` / `cleanup_pending === true` | Runner stays operationally healthy during legitimate running jobs or brief cleanup. |
+| **5. Latched Cleanup Failure** | `cleanup_failed === true` / persistent `/opt/onlinejudge/state/cleanup-failure.json` | Health check fails, admission remains latched closed across restarts, and `backend` latches `RUNNER_INTERVENTION_REQUIRED` until explicit 8-step operator recovery. |
 
 ---
 
@@ -59,129 +72,84 @@ stat -fc %T /sys/fs/cgroup            # Expected: cgroup2fs
 cat /sys/fs/cgroup/cgroup.controllers # Expected to include: cpu memory pids
 ```
 
-Prepare server-only env files (outside git; never commit secrets):
-```bash
-cp deploy/compose.prod.env.example deploy/compose.prod.env
-cp deploy/backend.prod.env.example deploy/backend.prod.env
-cp deploy/runner.prod.env.example deploy/runner.prod.env
-chmod 600 deploy/compose.prod.env deploy/backend.prod.env deploy/runner.prod.env
-```
-- Keep `CGROUP_PROFILE=local` in `deploy/runner.prod.env`. Never place `MONGO_URI`, `JWT_SECRET`, or `GEMINI_API_KEY` in `deploy/runner.prod.env`.
-- Keep `FORMAT_ENABLE_NATIVE=false` and `FORMAT_ENABLE_PYTHON=false` in `deploy/backend.prod.env`.
-- **Firewall**: During Phase 11.1 private verification, keep Azure NSG/UFW closed for `80`, `443`, `5000`, `8080`, `2019`. Only after Phase 11.1 benchmarking passes, open `80` and `443` for Caddy (`5000` and `8080` stay permanently unpublished/closed).
+Production environment files live strictly in `/opt/onlinejudge/env/` (`0700 root:root`, files `0600 root:root`; never commit secrets and never overwrite existing production files with examples during updates):
+- `/opt/onlinejudge/env/compose.prod.env` (contains `BACKEND_ENV_FILE=/opt/onlinejudge/env/backend.prod.env`, `RUNNER_BASE_URL=http://172.30.241.1:8080`, `RUNNER_DOCKER_NETWORK=onlinejudge-runner-net`, `RUNNER_BRIDGE_SUBNET=172.30.241.0/29`, `RUNNER_BRIDGE_GATEWAY=172.30.241.1`, `BACKEND_RUNNER_IP=172.30.241.2`).
+- `/opt/onlinejudge/env/backend.prod.env` (`FORMAT_ENABLE_NATIVE=false`, `FORMAT_ENABLE_PYTHON=false`, `RUNNER_BASE_URL=http://172.30.241.1:8080`, `TRUSTED_PROXY_IPS=172.30.240.10`, plus `MONGO_URI`, `JWT_SECRET`, `GEMINI_API_KEY`, matching `RUNNER_API_SECRET`).
+- `/opt/onlinejudge/env/runner.prod.env` (`CGROUP_PROFILE=ec2`, `RUNNER_HOST=172.30.241.1`, `EC2_CGROUP_SERVICE_PATH=/system.slice/onlinejudge-runner.service`, `ONLINEJUDGE_BASE_DIR=/opt/onlinejudge/current`, `NSJAIL_BIN=/opt/onlinejudge/current/bin/nsjail`, `JOBS_DIR=/opt/onlinejudge/jobs`, `RUNNER_STATE_DIR=/opt/onlinejudge/state`, `RUNNER_SHUTDOWN_GRACE_MS=15000`, matching `RUNNER_API_SECRET`; never place `MONGO_URI`, `JWT_SECRET`, or `GEMINI_API_KEY` here).
+- **Firewall**: Keep Azure NSG and UFW closed for `80`, `443`, `5000`, `8080`, `2019` during private verification; UFW should permit `tcp` port `8080` **only** from `172.30.241.2` on the `onlinejudge-runner-net` bridge interface (`br-<id>`). Only after public deployment approval may `80` and `443` open for Caddy (`5000` and `8080` stay permanently private).
 
 ---
 
-## 4. Restart Policies & Coordinated Operator Recovery
+## 4. Restart Policies, Bounded Shutdown & Coordinated Operator Recovery
 
-- **Restart policies**: `caddy` uses `restart: unless-stopped`; `backend` and `runner` use `restart: "no"`.
-- **Consequences**:
-  - `backend` and `runner` do **not** auto-restart on crash/OOM/exit, and a VM reboot requires manual/coordinated stack startup rather than letting `backend` or `runner` restart independently in an uncertain state.
-  - `caddy` remains running during backend downtime (returning `502`/`503` cleanly without dropping ACME state).
-  - Never try to recover an unhealthy or `RUNNER_INTERVENTION_REQUIRED` backend by restarting `backend` alone (`verifyStartupRunnerState()` will fail closed again if `runner` has `jobs_started > 0` or `cleanup_failed: true`).
-  - **Known shutdown limitation**: `runner/server.js` calls `server.close(() => process.exit(0))` without an active sandbox job termination hook or bounded shutdown timeout, so an active long evaluation exceeding `stop_grace_period: 20s` relies on Docker `SIGKILL` plus host inspection and `runner/src/startupCleanup.js` on the next coordinated start.
-
-### Coordinated Recovery & Startup Procedure
-```bash
-# 1. Stop application services cleanly
-docker compose --env-file deploy/compose.prod.env -f docker-compose.prod.yml down
-
-# 2. Verify no lingering nsjail/sandbox processes or orphaned cgroups on host
-ps aux | grep -E 'nsjail|oj-jobs'
-ls -la /sys/fs/cgroup/ 2>/dev/null || true
-
-# 3. Inspect prior failure logs if recovering from an incident
-docker compose --env-file deploy/compose.prod.env -f docker-compose.prod.yml logs --tail=200 backend runner
-
-# 4. Start fresh coordinated lifecycle (runner healthy first -> backend -> caddy)
-docker compose --env-file deploy/compose.prod.env -f docker-compose.prod.yml up -d
-```
+- **Restart policies**: `caddy` uses `restart: unless-stopped`; `backend` (`docker-compose.prod.yml`) uses `restart: "no"`; `onlinejudge-runner.service` uses `Restart=no`.
+- **Bounded runner shutdown**: `runner/server.js` enforces bounded graceful shutdown (`RUNNER_SHUTDOWN_GRACE_MS=15000` < systemd `TimeoutStopSec=25s`), rejects new requests with `503` during drain, waits briefly for active jobs, forcefully cleans up if bounded wait expires, and persists unresolved cleanup failures to `/opt/onlinejudge/state/cleanup-failure.json`.
+- **Coordinated lifecycle**: Never restart `backend` alone to recover `RUNNER_INTERVENTION_REQUIRED`, and never bypass `/opt/onlinejudge/state/cleanup-failure.json`. Always stop `backend`, stop `onlinejudge-runner.service`, verify zero orphaned processes/cgroups/workspaces (see the 8-step recovery procedure in Section 7), then start `onlinejudge-runner.service` before `backend`.
 
 ---
 
 ## 5. Phase 11.1 Private Azure Verification (No Public Ports)
 
-Use [`deploy/docker-compose.verify.yml`](file:///c:/Users/adigo/OnlineJudge/deploy/docker-compose.verify.yml) **only** for private Phase 11.1 verification (never include it in public deployment commands). Caddy does **not** start during initial private verification.
+Use [`deploy/docker-compose.verify.yml`](../deploy/docker-compose.verify.yml) **only** for private Phase 11.1 verification (never in public deployment). Caddy does **not** start during initial private verification.
 
 ```bash
-# On Azure VM: start ONLY runner and backend (backend bound solely to 127.0.0.1:5000)
-docker compose --env-file deploy/compose.prod.env \
-  -f docker-compose.prod.yml \
-  -f deploy/docker-compose.verify.yml \
-  up -d runner backend
+# 1. Start the host-native runner first and verify operational health
+sudo systemctl start onlinejudge-runner.service
+sudo -u oj-runner env $(sudo grep -E '^(RUNNER_HOST|RUNNER_PORT|RUNNER_API_SECRET)=' /opt/onlinejudge/env/runner.prod.env) \
+  node /opt/onlinejudge/current/runner/src/healthcheck.js
+
+# 2. Start ONLY backend bound solely to 127.0.0.1:5000
+sudo docker compose --env-file /opt/onlinejudge/env/compose.prod.env \
+  -f /opt/onlinejudge/docker-compose.prod.yml \
+  -f /opt/onlinejudge/deploy/docker-compose.verify.yml \
+  up -d backend
 ```
 
 From the developer workstation, create an SSH tunnel without opening Azure NSG ports `80`, `443`, `5000`, or `8080`:
 ```bash
-ssh -N -L 5000:127.0.0.1:5000 azureuser@104.214.168.44
+ssh -N -L 5000:127.0.0.1:5000 azureuser@<azure-host>
 ```
-- Because `TRUSTED_PROXY_IPS` remains set to Caddy's private IP (`172.30.240.10`), requests arriving over the SSH loopback forward come from the Docker bridge gateway (untrusted peer) and cannot spoof `X-Forwarded-For`.
-- **Browser / CORS note**: Production `FRONTEND_URL` validation strictly enforces `https://` origins. Do **not** weaken `env.js` or `FRONTEND_URL` to `http://localhost` for private testing. Use `curl` / API integration scripts against `http://127.0.0.1:5000` over SSH forwarding during private verification, and defer live browser CORS verification with the Vercel origin until Caddy HTTPS is verified on a restricted/staged DNS cutover (or test UI flows separately against a local dev backend).
+- Because `TRUSTED_PROXY_IPS` remains Caddy's private IP (`172.30.240.10`), requests over the SSH tunnel arrive from the Docker gateway (untrusted) and cannot spoof `X-Forwarded-For`.
+- **Browser / CORS note**: Production `FRONTEND_URL` validation enforces `https://` origins. Do **not** weaken `env.js` or `FRONTEND_URL` to `http://localhost` for private testing; use `curl`/scripts over the SSH tunnel until Caddy HTTPS staging.
 
 ---
 
 ## 6. Phase 11.1 Concrete Resource Benchmarking Plan
 
-Execute this read-only monitoring & workload sequence on `online-judge-server` while running `runner` + `backend` (and then `caddy` during final proxy staging):
+Execute this read-only monitoring & workload sequence on `online-judge-server` while running `onlinejudge-runner.service` + `backend` (and then `caddy` during final proxy staging):
 
 ### Live Monitoring Terminals
 ```bash
 # Terminal 1: Host memory, swap & CPU pressure (1s interval)
 vmstat 1
 
-# Terminal 2: Container RSS / CPU% snapshots
-watch -n 2 'free -h && echo "---" && docker stats --no-stream'
+# Terminal 2: Host RAM + backend/caddy container stats + runner daemon RSS
+watch -n 2 'free -h && echo "---" && sudo docker stats --no-stream && echo "---" && ps -o pid,rss,vsz,comm -u oj-runner'
 ```
 
 ### Step-by-Step Benchmark Sequence
-1. **Baseline host idle memory** (before starting containers):
-   ```bash
-   free -h
-   df -h
-   docker system df
-   ```
-2. **Backend + Runner idle baseline** (after `up -d runner backend` via `docker-compose.verify.yml`):
-   ```bash
-   free -h
-   docker stats --no-stream
-   ```
-3. **Caddy idle baseline** (when staging full proxy): capture `docker stats --no-stream` with `caddy` running.
-4. **Workload probes** (capture `docker stats --no-stream`, `free -h`, and read-only cgroup stats after each step):
+1. **Baseline host idle memory** (before starting services): `free -h`, `df -h`, `sudo docker system df`.
+2. **Runner + Backend idle baseline** (after starting `onlinejudge-runner.service` + `backend` via `docker-compose.verify.yml`).
+3. **Caddy idle baseline** (when staging proxy): capture `docker stats --no-stream`.
+4. **Workload probes**:
    - **JavaScript Prettier formatting** (100 KB input -> measures backend worker `64m` heap overhead).
-   - **Single Run & Compile benchmarks across all 5 languages**:
-     1. `c` compile + execute
-     2. `cpp` compile + execute (e.g., `<bits/stdc++.h>` + `std::sort` on 100k ints)
-     3. `python` execute
-     4. `javascript` execute
-     5. `java` compilation (`javac`) peak memory
-     6. `java` execution (`java`) peak memory (up to 512 MiB sandbox ceiling)
-   - **Full multi-test-case evaluation** (e.g., 20–50 test cases in C++ and Java under `RUNNER_MAX_EVAL_TIMEOUT_MS=180000`).
-   - **Maximum payload test**: ~256 KiB source + 256 KiB stdin, and ~4 MiB evaluation response boundary.
-   - **Queue saturation**: submit 5 concurrent Run requests from different test users -> confirm 1 active, 3 queued (`QUEUE_FULL` 503 on 5th), clean queue drain.
-   - **Repeated sequential runs**: 20 consecutive C++/Java runs -> verify RSS stabilizes and zero workspace leak.
+   - **All 5 languages** (`c`, `cpp`, `python`, `javascript`, `java` compile `javac` + `java` up to 512 MiB sandbox limit).
+   - **Multi-test-case evaluation** (20–50 cases under `RUNNER_MAX_EVAL_TIMEOUT_MS=180000`), **max payload (~256 KiB src/stdin, ~4 MiB eval)**, **queue saturation (5 concurrent requests)**, and **20 sequential runs** (confirming stable RSS and zero workspace/cgroup leaks).
 
 ### Read-Only Kernel, Cgroup & Disk Inspection
 ```bash
-# Kernel OOM events (run with sudo if dmesg is restricted)
-dmesg -T | grep -iE 'oom|killed process' || journalctl -k --no-pager | grep -iE 'oom|killed process'
-
-# Read-only runner container cgroup memory events & CPU throttling (replace <cid> with runner container ID)
-CID=$(docker compose --env-file deploy/compose.prod.env -f docker-compose.prod.yml ps -q runner)
-docker exec "$CID" sh -c 'cat /sys/fs/cgroup/memory.events 2>/dev/null; echo "---"; cat /sys/fs/cgroup/cpu.stat 2>/dev/null; echo "---"; ls -la /opt/onlinejudge/jobs /sys/fs/cgroup/oj-jobs 2>/dev/null'
-
-# Disk & Docker usage
+sudo dmesg -T | grep -iE 'oom|killed process' || sudo journalctl -k --no-pager | grep -iE 'oom|killed process'
+ls -la /opt/onlinejudge/jobs /sys/fs/cgroup/system.slice/onlinejudge-runner.service/oj-jobs 2>/dev/null
+cat /sys/fs/cgroup/system.slice/onlinejudge-runner.service/memory.peak /sys/fs/cgroup/system.slice/onlinejudge-runner.service/memory.events 2>/dev/null
+cat /sys/fs/cgroup/system.slice/onlinejudge-runner.service/cpu.stat 2>/dev/null
 df -h
-docker system df
 ```
 
 ### Mandatory Phase 11.1 Pass Criteria (Before Public Deployment)
-- Zero host or container OOM kills (`oom_kill 0` in kernel logs and `memory.events`).
-- Zero unexpected `backend` or `runner` container exits (`docker compose ps` shows clean running/healthy state throughout).
-- Zero lost, hung, or orphaned sandbox jobs (`ls -la /opt/onlinejudge/jobs` and `/sys/fs/cgroup/oj-jobs` contain no leftover `job-*` directories after completion).
-- No persistent workspace disk growth across repeated runs.
-- No unexplained execution timeouts under normal VM CPU credit levels (record `cpu.stat` `nr_throttled` / `throttled_usec`).
-- All 5 languages (`c`, `cpp`, `python`, `java`, `javascript`) compile and pass end-to-end Run & Submit checks cleanly (if Java or another runtime threatens host stability at 836 MiB RAM, keep it disabled before opening public traffic).
-- Host retains sufficient free/available operational RAM headroom (not thrashing swap) and measured peaks yield justified container-level `mem_limit` / `cpus` values to add back into `docker-compose.prod.yml` before public launch.
+- Zero host, service, or container OOM kills (except intentional sandbox OOM tests where only the sandboxed child reports `oom_kill` in its job cgroup and is cleanly reaped).
+- Zero unexpected `backend` container or `onlinejudge-runner.service` exits.
+- Zero orphaned workspaces (`/opt/onlinejudge/jobs`), zero orphaned cgroups (`.../oj-jobs`), and zero residual `nsjail` processes.
+- Stable memory headroom across repeated runs yielding measured container `mem_limit`/`cpus` and systemd `MemoryMax`/`CPUQuota` limits.
 
 ---
 
@@ -261,35 +229,29 @@ If the GHCR packages are **private**, authenticate Docker on the Azure VM using 
    chmod 600 ~/.docker/config.json
    ```
 
-### Pulling, Verifying & Configuring Pinned Images on the Azure VM
-1. Populate `deploy/compose.prod.env` on the Azure VM (never commit this file) using the exact `@sha256:` references from the workflow summary:
-   ```bash
+### Pulling & Verifying Pinned Images on the Azure VM
+1. Populate `/opt/onlinejudge/env/compose.prod.env` on the Azure VM (never commit this file or copy local `.env` files) using the exact `@sha256:` references from the workflow summary:
+   ```text
    BACKEND_IMAGE=ghcr.io/<owner>/<repository>-backend@sha256:<backend-digest>
    RUNNER_IMAGE=ghcr.io/<owner>/<repository>-runner@sha256:<runner-digest>
    ```
-2. Pull the digest-pinned images cleanly onto the Azure VM:
+2. Pull the digest-pinned `backend` image for Compose and pull the `RUNNER_IMAGE` **distribution artifact** solely so `deploy/scripts/install-runner.sh` can extract its host-native runner files (do **not** start `RUNNER_IMAGE` as a container):
    ```bash
-   docker compose --env-file deploy/compose.prod.env -f docker-compose.prod.yml pull backend
-   docker pull --platform=linux/amd64 "$RUNNER_IMAGE"
+   sudo docker compose --env-file /opt/onlinejudge/env/compose.prod.env -f /opt/onlinejudge/docker-compose.prod.yml pull backend
+   RUNNER_IMAGE="$(sudo awk -F= '/^RUNNER_IMAGE=/{print substr($0, index($0,$2))}' /opt/onlinejudge/env/compose.prod.env)"
+   BACKEND_IMAGE="$(sudo awk -F= '/^BACKEND_IMAGE=/{print substr($0, index($0,$2))}' /opt/onlinejudge/env/compose.prod.env)"
+   sudo docker pull --platform=linux/amd64 "$RUNNER_IMAGE"
    ```
-   *(Because the execution runner now runs host-natively via `onlinejudge-runner.service`, `docker-compose.prod.yml` manages `backend` and `caddy`, while `deploy/scripts/install-runner.sh` extracts runner artifacts from `RUNNER_IMAGE`.)*
-3. Confirm both pulled images target `linux/amd64`:
+3. Confirm both pulled images target `linux/amd64` and inspect `.RepoDigests`:
    ```bash
-   set -a && . ./deploy/compose.prod.env && set +a
-   docker image inspect "$BACKEND_IMAGE" --format '{{.Os}}/{{.Architecture}}'
-   docker image inspect "$RUNNER_IMAGE" --format '{{.Os}}/{{.Architecture}}'
-   # Expected for both: linux/amd64
+   sudo docker image inspect "$BACKEND_IMAGE" --format '{{.Os}}/{{.Architecture}} {{json .RepoDigests}}'
+   sudo docker image inspect "$RUNNER_IMAGE" --format '{{.Os}}/{{.Architecture}} {{json .RepoDigests}}'
    ```
-4. Verify the pulled image digests match the workflow summary:
-   ```bash
-   docker image inspect "$BACKEND_IMAGE" --format '{{json .RepoDigests}}'
-   docker image inspect "$RUNNER_IMAGE" --format '{{json .RepoDigests}}'
-   ```
-5. Proceed to **Section 5 (Phase 11.1 Private Azure Verification)**, **Section 6 (Benchmarking Plan)**, and **Section 7 (Host-Native Systemd Runner Deployment & Verification)**. **Azure VM runtime verification remains mandatory regardless of GitHub Actions results.**
+4. Proceed to **Section 8 (Host-Native Production Runner)** and then **Sections 5 & 6**. **Azure VM runtime verification remains mandatory regardless of GitHub Actions results.**
 
 ---
 
-## 7. Host-Native Production Runner (Phase 11.1.4C)
+## 8. Host-Native Production Runner (Phase 11.1.4C & 11.1.4D.11D)
 
 ### Architecture Overview
 Containerized `runner` execution is blocked in Docker on GitHub-hosted Linux and Azure (`mount: /sys/fs/cgroup: cannot remount cgroup read-write, is write-protected.`). Production uses:
@@ -304,7 +266,12 @@ Caddy (Docker, proxy-net 172.30.240.10)
 ```
 
 - **Local development** (`docker-compose.yml`) remains unchanged (`CGROUP_PROFILE=local`).
-- **Production Compose** (`docker-compose.prod.yml`) runs only `backend` and `caddy`; `runner` is installed atomically from the pinned `RUNNER_IMAGE` artifact on the Azure host.
+- **Production Compose** (`docker-compose.prod.yml`) runs only `backend` and `caddy`; `runner` is installed atomically from the pinned `RUNNER_IMAGE` **distribution artifact** on the Azure host (never started as a container).
+
+### Verified Host-Native Compatibility Corrections (Phase 11.1.4D.11D)
+1. **Disable nsjail procfs mount (`--disable_proc`)**: `runner/src/sandboxRunner.js` (`buildNsjailArgs()`) passes `--disable_proc` for every compilation and execution invocation across all five languages. Systemd kernel protection settings mask portions of host `/proc`, causing `mount('/proc', ...) failed: Operation not permitted` inside user namespaces; `--disable_proc` resolves this without relaxing systemd protections or disabling user/PID/net/mount/IPC/UTS/cgroup namespaces.
+2. **Java dynamic library search path (`LD_LIBRARY_PATH=/opt/toolchain/lib`)**: When procfs is disabled, OpenJDK binaries (`javac`/`java`) fail dynamic library resolution (`exit 127`). `buildNsjailArgs()` injects `--env LD_LIBRARY_PATH=/opt/toolchain/lib` strictly for `language === 'java'` (compile and execute), never globally on the daemon or other languages, and rejects loader overrides (`LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`) via `extraEnv` or HTTP requests.
+3. **Traversable job directory permissions (`JOB_DIR = 0o711`)**: `runner/src/workspace.js` sets `PERMISSIONS.JOB_DIR` to `0o711` (`JOBS_DIR` `0o711`, `SRC_DIR` `0o755`, `SRC_FILE` `0o644`, `BUILD_DIR` `0o733`, `META_DIR` `0o700` unmounted) with exclusive non-recursive `mkdir`, symlink rejection, and runner ownership preservation. This allows mapped sandbox UID/GID `65534` processes to traverse `oj-runner`-owned job directories during nsjail bind-mount initialization. **Security note**: mode `0711` permits traversal only and does not independently guarantee cross-job confidentiality; cross-job isolation must continue to rely on restricted mount namespaces, non-enumerable paths, and mandatory live confidentiality verification.
 
 ### Host Prerequisites (Azure Ubuntu 24.04 x86_64)
 1. Required runtime libraries for `nsjail`:
@@ -329,9 +296,14 @@ Caddy (Docker, proxy-net 172.30.240.10)
 - **Daemon identity**: Runs under dedicated non-login system account `oj-runner:oj-runner` (not `root`, and never added to the `docker` group).
 - **Capabilities**: `CapabilityBoundingSet` and `AmbientCapabilities` are restricted to `CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL` so `nsjail` can create mount/PID/net/user/cgroup namespaces and map UID/GID `65534:65534` under Ubuntu 24.04 (`kernel.apparmor_restrict_unprivileged_userns=1`) while keeping `NoNewPrivileges=yes` enabled and omitting `CAP_DAC_OVERRIDE` / `CAP_DAC_READ_SEARCH`.
 - **Credential & Docker isolation**: `/opt/onlinejudge/env/backend.prod.env` (`0600 root:root`), `/opt/onlinejudge/env/runner.prod.env` (`0600 root:root`), and `/opt/onlinejudge/env/compose.prod.env` (`0600 root:root`) reside in `/opt/onlinejudge/env` (`0700 root:root`) and are additionally masked via `InaccessiblePaths=-/opt/onlinejudge/env/backend.prod.env -/run/docker.sock -/var/run/docker.sock -/var/lib/docker -/root -/home`. `runner.prod.env` must never contain `MONGO_URI`, `JWT_SECRET`, or `GEMINI_API_KEY`.
-- **Public approval blockers (Phase 11.1.7 gate before Phase 11.1.10)**:
-  - **Ambient `CAP_SYS_ADMIN` exposure**: Conditionally acceptable **only for private Azure verification with trusted diagnostic/test programs**. Because Node.js holds `CAP_SYS_ADMIN`, `ProtectSystem=strict`, `ProtectHome=yes`, and `InaccessiblePaths=` are defense-in-depth only and **not** a complete isolation boundary against a compromised Node.js daemon. **Phase 11.1.7 must evaluate and implement a narrowly scoped privileged execution broker or alternative privilege separation before Phase 11.1.10 public deployment approval.**
-  - **Abrupt termination / crash recovery**: `cleanup-failure.json` is written during handled startup, execution, or graceful `SIGTERM` failures, and **may not be persisted on abrupt `SIGKILL`, OOM kill, or storage failure**. During controlled private verification, abnormal runner termination requires **mandatory manual host inspection** (check processes, `oj-jobs` cgroups, and `/opt/onlinejudge/jobs`). Phase 11.1.7 crash-recovery hardening must evaluate writing a persistent dirty-state marker *before* execution admission.
+- **Mandatory public deployment blockers (must all pass before Phase 11.1.10 public approval)**:
+  1. **Privilege separation**: Ambient `CAP_SYS_ADMIN` (plus `SETUID`/`SETGID`/`SYS_CHROOT`/`CHOWN`/`FOWNER`/`KILL`) in an HTTP-facing Node.js daemon is conditionally acceptable **only for private Azure verification with trusted inputs**. Because Node.js holds `CAP_SYS_ADMIN`, `ProtectSystem=strict`, `ProtectHome=yes`, and `InaccessiblePaths=` are defense-in-depth only and do not isolate a compromised root-capable runtime; Phase 11.1.7 must evaluate and implement privilege separation or a narrowly scoped execution broker.
+  2. **Crash-resistant persistent dirty-state tracking**: `/opt/onlinejudge/state/cleanup-failure.json` is written on handled startup, execution, and graceful `SIGTERM` failures, and may not be written on abrupt `SIGKILL`, OOM kill, or storage failure (requiring manual host inspection after abnormal termination during private verification). Phase 11.1.7 must evaluate a persistent dirty-state marker established *before* execution admission.
+  3. **Comprehensive live sandbox isolation & resource enforcement tests**: Full `seccomp-smoke-test.sh`, `rootfs-smoke-test.sh`, `sandbox-smoke-test.sh`, `resource-limits-smoke-test.sh`, `execution-engine-smoke-test.sh`, and `api-smoke-test.sh` verification on Azure (testing blocked syscalls, OOM kills, swap=0, PID caps, CPU quotas, timeouts, and read-only enforcement).
+  4. **Cross-job confidentiality verification**: Live verification that `0o711` job directories + mount namespaces prevent cross-job or `meta/` reads/writes from inside sandboxes.
+  5. **Combined stack resource benchmarking**: Measured peak RAM, swap, and CPU telemetry across concurrent `caddy`, `backend`, `onlinejudge-runner.service`, and heavy C++/Java workloads on the 836 MiB Azure VM.
+  6. **Measured outer service resource limits**: Verified container-level `mem_limit`/`cpus` (`docker-compose.prod.yml`) and systemd `MemoryMax`/`CPUQuota` (`onlinejudge-runner.service`).
+  7. **Network isolation & firewall verification**: Verified loopback/bridge binding (`172.30.241.1:8080`), `onlinejudge-runner-net` peer isolation, UFW `INPUT` filtering, and closed Azure NSG ports `5000`/`8080`.
 
 **Standalone bounded Azure verification procedure for `oj-runner` capability & hardening compatibility** (trusted diagnostics only; uses `/opt/toolchain/bin/python3` inside `/opt/onlinejudge/current/rootfs/python` + `python.kafel` — do not weaken capabilities, systemd hardening, AppArmor, or seccomp):
 ```bash
@@ -384,6 +356,7 @@ trap 'rm -f "$PROBE_OUT"; rmdir "${JOB_CG}"/NSJAIL.* 2>/dev/null || true; rmdir 
 /opt/onlinejudge/current/bin/nsjail \
   --really_quiet \
   --mode o \
+  --disable_proc \
   --user 65534:65534:1 \
   --group 65534:65534:1 \
   --chroot /opt/onlinejudge/current/rootfs/python \
@@ -438,20 +411,22 @@ Because `/opt/onlinejudge` was previously initialized under `azureuser`, establi
 
 1. **Stage files from local workstation into `$HOME/oj-stage` on Azure** (never SCP directly into `/opt/onlinejudge`):
    ```bash
-   ssh <azure-user>@<azure-host> 'mkdir -p ~/oj-stage/deploy/scripts ~/oj-stage/deploy/systemd'
+   ssh <azure-user>@<azure-host> 'mkdir -p ~/oj-stage/deploy/scripts ~/oj-stage/deploy/systemd ~/oj-stage/deploy/tests'
    scp docker-compose.prod.yml <azure-user>@<azure-host>:~/oj-stage/docker-compose.prod.yml
    scp deploy/docker-compose.verify.yml deploy/Caddyfile deploy/README.md \
      <azure-user>@<azure-host>:~/oj-stage/deploy/
-   scp deploy/scripts/install-runner.sh \
-     <azure-user>@<azure-host>:~/oj-stage/deploy/scripts/install-runner.sh
+   scp deploy/scripts/install-runner.sh deploy/scripts/run-host-native-compat.sh \
+     <azure-user>@<azure-host>:~/oj-stage/deploy/scripts/
    scp deploy/systemd/onlinejudge-runner.service \
      <azure-user>@<azure-host>:~/oj-stage/deploy/systemd/onlinejudge-runner.service
+   scp runner/tests/host-native-compat.js \
+     <azure-user>@<azure-host>:~/oj-stage/deploy/tests/host-native-compat.js
    ```
 2. **Protect hierarchy & install staged files as `root` on Azure**:
    ```bash
    sudo chown root:root /opt/onlinejudge
    sudo chmod 0755 /opt/onlinejudge
-   sudo install -d -o root -g root -m 0755 /opt/onlinejudge/releases /opt/onlinejudge/deploy /opt/onlinejudge/deploy/scripts /opt/onlinejudge/deploy/systemd
+   sudo install -d -o root -g root -m 0755 /opt/onlinejudge/releases /opt/onlinejudge/deploy /opt/onlinejudge/deploy/scripts /opt/onlinejudge/deploy/systemd /opt/onlinejudge/deploy/tests
    sudo install -d -o root -g root -m 0700 /opt/onlinejudge/env
    sudo install -d -o oj-runner -g oj-runner -m 0711 /opt/onlinejudge/jobs
    sudo install -d -o oj-runner -g oj-runner -m 0700 /opt/onlinejudge/state
@@ -461,7 +436,9 @@ Because `/opt/onlinejudge` was previously initialized under `azureuser`, establi
    sudo install -o root -g root -m 0644 ~/oj-stage/deploy/Caddyfile /opt/onlinejudge/deploy/Caddyfile
    sudo install -o root -g root -m 0644 ~/oj-stage/deploy/README.md /opt/onlinejudge/deploy/README.md
    sudo install -o root -g root -m 0750 ~/oj-stage/deploy/scripts/install-runner.sh /opt/onlinejudge/deploy/scripts/install-runner.sh
+   sudo install -o root -g root -m 0750 ~/oj-stage/deploy/scripts/run-host-native-compat.sh /opt/onlinejudge/deploy/scripts/run-host-native-compat.sh
    sudo install -o root -g root -m 0644 ~/oj-stage/deploy/systemd/onlinejudge-runner.service /opt/onlinejudge/deploy/systemd/onlinejudge-runner.service
+   sudo install -o root -g root -m 0644 ~/oj-stage/deploy/tests/host-native-compat.js /opt/onlinejudge/deploy/tests/host-native-compat.js
    rm -rf ~/oj-stage
    ```
 
@@ -690,3 +667,12 @@ Required 8-step recovery procedure:
      node /opt/onlinejudge/current/runner/src/cleanupState.js --acknowledge-recovery --confirm-clean-host
    ```
 8. Start runner first, verify authenticated health (`node /opt/onlinejudge/current/runner/src/healthcheck.js`), then start `backend` (`docker-compose.verify.yml`).
+
+### Reusable Host-Native Compatibility Integration Test
+Run the 9-program compatibility suite (`runner/tests/host-native-compat.js`) through `deploy/scripts/run-host-native-compat.sh` under a unique, bounded `systemd-run` transient service (`User=oj-runner`, `Delegate=cpu memory pids`, `RuntimeMaxSec=240s`, `TimeoutStopSec=30s`, `KillMode=mixed`, production capabilities, and systemd hardening):
+```bash
+sudo bash /opt/onlinejudge/deploy/scripts/run-host-native-compat.sh
+```
+- **Preconditions & locking**: Starting or restarting `onlinejudge-runner.service` is **prohibited** while this diagnostic runs. The launcher rejects any `active`, `activating`, `reloading`, `deactivating`, or unresolved `failed` state on `onlinejudge-runner.service`, acquires a non-blocking exclusive `/run/lock/onlinejudge-host-compat.lock` held until post-execution cleanup verification completes, and refuses to run if conflicting diagnostic units, residual `jobs/` entries, residual `oj-jobs` cgroups, unresolved `/opt/onlinejudge/state/cleanup-failure.json`, or non-root-owned/runner-writable paths exist.
+- **Coverage**: Uses the actual `executeJob()` pipeline across all five languages (`c-stdin`, `cpp-stdin`, `python-stdin`, `javascript-stdin`, `java-stdin`, `c-memory`, `python-stdlib-tmp`, `java-threads`, `javascript-workers`), asserting compilation/execution success, exact stdout, zero timeouts/OOM/signals, immediate stop on cleanup failure, zero residual workspaces, and `verifyJobCgroupsRemoved()`.
+- **Scope boundary**: Passing this integration test establishes **runtime compatibility only** with trusted programs under the current systemd configuration. It does **not** substitute for comprehensive live sandbox security testing (blocked syscalls, symlink/path escapes, cross-job confidentiality, resource exhaustion caps, and privilege separation).
