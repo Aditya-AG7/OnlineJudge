@@ -18,8 +18,30 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
+COPY broker/patches/nsjail-3.4-broker-sync.patch /tmp/nsjail-3.4-broker-sync.patch
+
 RUN git clone --depth 1 --branch 3.4 --recurse-submodules https://github.com/google/nsjail.git /nsjail \
-    && make -C /nsjail -j"$(nproc)"
+    && test "$(git -C /nsjail rev-parse HEAD)" = "079d70dda4aa1edd9512cfd25ff1e47e316dc355" \
+    && git -C /nsjail apply --check /tmp/nsjail-3.4-broker-sync.patch \
+    && git -C /nsjail apply /tmp/nsjail-3.4-broker-sync.patch \
+    && make -C /nsjail -j"$(nproc)" \
+    && /nsjail/nsjail --help 2>&1 | grep -q -- '--broker_sync_fds'
+
+FROM ubuntu:24.04 AS broker-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    coreutils \
+    g++ \
+    make \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY broker /broker-src
+
+RUN make -C /broker-src verify-deps \
+    && make -C /broker-src release \
+    && test -x /broker-src/build/release/oj-broker
 
 FROM ubuntu:24.04
 
@@ -45,6 +67,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=nsjail-builder /nsjail/nsjail /usr/local/bin/nsjail
+COPY --from=broker-builder /broker-src/build/release/oj-broker /usr/local/bin/oj-broker
+RUN chmod 0755 /usr/local/bin/nsjail /usr/local/bin/oj-broker
 
 WORKDIR /opt/onlinejudge/runner
 
@@ -53,8 +77,9 @@ RUN npm ci --omit=dev
 
 COPY . .
 
-RUN chmod +x /opt/onlinejudge/runner/scripts/build-rootfs.sh \
-    /opt/onlinejudge/runner/tests/*.sh \
+RUN rm -rf /opt/onlinejudge/runner/broker \
+    && chmod +x /opt/onlinejudge/runner/scripts/build-rootfs.sh \
+       /opt/onlinejudge/runner/tests/*.sh \
     && /opt/onlinejudge/runner/scripts/build-rootfs.sh \
     && chmod 0700 /opt/onlinejudge/runner
 

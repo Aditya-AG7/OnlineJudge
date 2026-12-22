@@ -713,3 +713,49 @@ sudo bash /opt/onlinejudge/deploy/scripts/run-host-native-compat.sh
 - **Preconditions & locking**: Starting or restarting `onlinejudge-runner.service` is **prohibited** while this diagnostic runs. The launcher rejects any `active`, `activating`, `reloading`, `deactivating`, or unresolved `failed` state on `onlinejudge-runner.service`, acquires a non-blocking exclusive `/run/lock/onlinejudge-host-compat.lock` held until post-execution cleanup verification completes, and refuses to run if conflicting diagnostic units, residual `jobs/` entries, residual `oj-jobs` cgroups, unresolved `/opt/onlinejudge/state/cleanup-failure.json`, or non-root-owned/runner-writable paths exist.
 - **Coverage**: Uses the actual `executeJob()` pipeline across all five languages (`c-stdin`, `cpp-stdin`, `python-stdin`, `javascript-stdin`, `java-stdin`, `c-memory`, `python-stdlib-tmp`, `java-threads`, `javascript-workers`), asserting compilation/execution success, exact stdout, zero timeouts/OOM/signals, immediate stop on cleanup failure, zero residual workspaces, and `verifyJobCgroupsRemoved()`.
 - **Scope boundary**: Passing this integration test establishes **runtime compatibility only** with trusted programs under the current systemd configuration. It does **not** substitute for comprehensive live sandbox security testing (blocked syscalls, symlink/path escapes, cross-job confidentiality, resource exhaustion caps, and privilege separation).
+
+---
+
+## Phase 11.1.7D.2 — Separated Native Execution Broker Architecture
+
+### Service Separation & Combined Resource Budget
+- **Shared Slice (`deploy/systemd/onlinejudge.slice`)**: `/sys/fs/cgroup/onlinejudge.slice` enforces `CPUQuota=125%`, `CPUQuotaPeriodSec=100ms`, `MemoryHigh=384M`, `MemoryMax=448M`, `MemorySwapMax=0`, `TasksMax=128` across both host-native services.
+- **Privileged Native Broker (`deploy/systemd/onlinejudge-broker.service`)**:
+  - Account: `oj-broker:oj-broker` (`--system --no-create-home --shell /usr/sbin/nologin`).
+  - `Type=notify`, `NotifyAccess=main`, `Delegate=cpu memory pids`, `OOMPolicy=continue`, `Restart=no`.
+  - Retains `CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL` (pending live minimization verification; systemd hardening does not contain a compromised `CAP_SYS_ADMIN` process).
+  - No TCP port; communicates strictly over `/run/onlinejudge-broker/broker.sock` (`0660 oj-broker:oj-runner`) inside `/run/onlinejudge-broker` (`0750 oj-broker:oj-runner` via `/etc/tmpfiles.d/onlinejudge-broker.conf`), authenticating peers via `SO_PEERCRED` (`oj-runner` UID).
+  - Read/write access restricted to `/opt/onlinejudge/jobs`, `/opt/onlinejudge/state`, and `/run/onlinejudge-broker`. `/opt/onlinejudge/env`, Docker sockets, `/root`, and `/home` are inaccessible.
+- **Unprivileged HTTP Runner (`deploy/systemd/onlinejudge-runner.service`)**:
+  - Account: `oj-runner:oj-runner` (`Delegate=no`, `CapabilityBoundingSet=`, `AmbientCapabilities=`).
+  - `MemoryMax=128M` (provisional until live maximum-payload Azure verification), `TasksMax=32`, `Wants=onlinejudge-broker.service`, `After=onlinejudge-broker.service network-online.target`.
+  - Connects to `RUNNER_BROKER_SOCKET=/run/onlinejudge-broker/broker.sock` on `http://172.30.241.1:8080`.
+  - Fails closed (`status=unavailable`, HTTP `503` on `/api/v1/run` and `/api/v1/evaluate`) when the broker is absent or degraded; never falls back to legacy execution in `NODE_ENV=production`.
+
+### Release Directory Ownership Matrix
+- `/opt/onlinejudge/releases/<release-id>/`: `0755 root:root`
+- `bin/` (`oj-broker`, patched `nsjail`): `0750 root:oj-broker` (not executable by `oj-runner`)
+- `runner/`, `rootfs/`, `toolchains/`: `root:root` read-only (`u=rX,g=rX,o=rX`)
+- `/opt/onlinejudge/jobs`: `0711 oj-broker:oj-broker`
+- `/opt/onlinejudge/state`: `0700 oj-broker:oj-broker` (initialized offline via `oj-broker --init-state`)
+
+### Coordinated Startup & Shutdown Order
+**Startup:**
+1. Verify clean host and installed configuration (`manifest.json`, `initialized.json`, `session.json == CLEAN`).
+2. `sudo systemctl start onlinejudge-broker.service` (systemd `READY=1` confirms IPC listener + clean startup state; execution admission readiness additionally requires `onlinejudge-runner.service` cgroup presence).
+3. Verify native broker readiness.
+4. `sudo systemctl start onlinejudge-runner.service`
+5. Verify authenticated runner operational health (`/api/v1/status`).
+6. Start backend with private verification override (`docker compose ... -f deploy/docker-compose.verify.yml up -d --no-deps backend`).
+7. Verify backend-to-runner connectivity.
+
+**Shutdown:**
+1. Stop backend container (`docker compose ... stop backend`).
+2. `sudo systemctl stop onlinejudge-runner.service` (drains/cancels active work, awaits broker cleanup).
+3. `sudo systemctl stop onlinejudge-broker.service` (verifies zero residual workspaces/cgroups and durably publishes `CLEAN` `session.json`).
+4. Verify absence of residual sandbox resources.
+
+### Rollback, Legacy Downgrade & Manual Recovery
+- **Broker -> Broker Rollback**: `sudo deploy/scripts/install-runner.sh --rollback` (refuses if services are active, `session.json` is `OPEN`, `active/` is non-empty, `cleanup-failure.json` exists, or residual jobs/cgroups/nsjail processes exist; note `session.json` with `state == "CLEAN"` is valid).
+- **Broker -> Legacy Downgrade (Private Verification Only)**: `sudo deploy/scripts/install-runner.sh --downgrade-legacy` (archives clean broker state before restoring `oj-runner` ownership).
+- **Manual Dirty-State Recovery**: Inspect `/opt/onlinejudge/state/cleanup-failure.json`, `/opt/onlinejudge/state/session.json`, `/opt/onlinejudge/state/active/`, `/opt/onlinejudge/jobs/`, and `/sys/fs/cgroup/onlinejudge.slice/onlinejudge-broker.service/oj-jobs/` before clearing verified dead resources; never run blind `rm -rf` on unresolved production state.

@@ -1,0 +1,134 @@
+diff --git a/cmdline.cc b/cmdline.cc
+index 51b439b..d5a7034 100644
+--- a/cmdline.cc
++++ b/cmdline.cc
+@@ -160,6 +160,7 @@ static const struct custom_option custom_opts[] = {
+     { { "cgroupv2_mount", required_argument, NULL, 0x0834}, "Location of cgroupv2 directory (default: '/sys/fs/cgroup')"},
+     { { "use_cgroupv2", no_argument, NULL, 0x0835}, "Use cgroup v2"},
+     { { "detect_cgroupv2", no_argument, NULL, 0x0836}, "Use cgroupv2, if it is available. (Specify instead of use_cgroupv2)"},
++    { { "broker_sync_fds", required_argument, NULL, 0x0837}, "Private supervisor sync pipes (<ready_wfd>:<ack_rfd>)"},
+     { { "iface_no_lo", no_argument, NULL, 0x700 }, "Don't bring the 'lo' interface up" },
+     { { "iface_own", required_argument, NULL, 0x704 }, "Move this existing network interface into the new NET namespace. Can be specified multiple times" },
+     { { "macvlan_iface", required_argument, NULL, 'I' }, "Interface which will be cloned (MACVLAN) and put inside the subprocess' namespace as 'vs'" },
+@@ -537,6 +538,8 @@ std::unique_ptr<nsjconf_t> parseArgs(int argc, char *argv[]) {
+ 	nsjconf->forward_signals = false;
+ 	nsjconf->orig_uid = getuid();
+ 	nsjconf->orig_euid = geteuid();
++	nsjconf->broker_sync_ready_fd = -1;
++	nsjconf->broker_sync_ack_fd = -1;
+ 	nsjconf->seccomp_fprog.filter = NULL;
+ 	nsjconf->seccomp_fprog.len = 0;
+ 	nsjconf->seccomp_log = false;
+@@ -974,6 +977,24 @@ std::unique_ptr<nsjconf_t> parseArgs(int argc, char *argv[]) {
+ 		case 0x836:
+ 			nsjconf->detect_cgroupv2 = true;
+ 			break;
++		case 0x837: {
++			int wfd = -1;
++			int rfd = -1;
++			char tail = '\0';
++			if (sscanf(optarg, "%d:%d%c", &wfd, &rfd, &tail) != 2 || wfd <= 2 || rfd <= 2 || wfd == rfd) {
++				LOG_E("Invalid --broker_sync_fds='%s' (expected <wfd>:<rfd> with fds > 2)", optarg);
++				return nullptr;
++			}
++			if (fcntl(wfd, F_GETFD) == -1 || fcntl(rfd, F_GETFD) == -1) {
++				PLOG_E("Invalid --broker_sync_fds descriptors %d:%d", wfd, rfd);
++				return nullptr;
++			}
++			(void)fcntl(wfd, F_SETFD, FD_CLOEXEC);
++			(void)fcntl(rfd, F_SETFD, FD_CLOEXEC);
++			nsjconf->broker_sync_ready_fd = wfd;
++			nsjconf->broker_sync_ack_fd = rfd;
++			break;
++		}
+ 		case 'P':
+ 			nsjconf->kafel_file_path = optarg;
+ 			break;
+diff --git a/nsjail.h b/nsjail.h
+index 38c9851..c16dd22 100644
+--- a/nsjail.h
++++ b/nsjail.h
+@@ -171,6 +171,8 @@ struct nsjconf_t {
+ 	int nice_level;
+ 	uid_t orig_uid;
+ 	uid_t orig_euid;
++	int broker_sync_ready_fd;
++	int broker_sync_ack_fd;
+ 	std::vector<mount_t> mountpts;
+ 	std::map<pid_t, pids_t> pids;
+ 	std::vector<idmap_t> uids;
+diff --git a/subproc.cc b/subproc.cc
+index 3ef143f..2a055e4 100644
+--- a/subproc.cc
++++ b/subproc.cc
+@@ -56,6 +56,24 @@
+ 
+ namespace subproc {
+ 
++static bool brokerSyncGate(int ready_wfd, int ack_rfd, const std::string& msg, char expected_ack) {
++	if (ready_wfd < 0 || ack_rfd < 0) {
++		return true;
++	}
++	if (!util::writeToFd(ready_wfd, msg.data(), msg.size())) {
++		PLOG_E("write(broker_sync_ready_fd=%d) failed", ready_wfd);
++		return false;
++	}
++	char ack = 0;
++	ssize_t n = TEMP_FAILURE_RETRY(read(ack_rfd, &ack, 1));
++	if (n != 1 || ack != expected_ack) {
++		LOG_W("broker_sync_ack_fd=%d returned n=%zd ack=0x%02x (expected 0x%02x)",
++		    ack_rfd, n, static_cast<unsigned char>(ack), static_cast<unsigned char>(expected_ack));
++		return false;
++	}
++	return true;
++}
++
+ #if !defined(CLONE_NEWCGROUP)
+ #define CLONE_NEWCGROUP 0x02000000
+ #endif /* !defined(CLONE_NEWCGROUP) */
+@@ -164,6 +182,14 @@ static void newProc(nsjconf_t* nsjconf, int netfd, int fd_in, int fd_out, int fd
+ 	if (!contain::setupFD(nsjconf, fd_in, fd_out, fd_err)) {
+ 		return;
+ 	}
++	if (nsjconf->broker_sync_ready_fd >= 0) {
++		close(nsjconf->broker_sync_ready_fd);
++		nsjconf->broker_sync_ready_fd = -1;
++	}
++	if (nsjconf->broker_sync_ack_fd >= 0) {
++		close(nsjconf->broker_sync_ack_fd);
++		nsjconf->broker_sync_ack_fd = -1;
++	}
+ 	if (!resetEnv()) {
+ 		return;
+ 	}
+@@ -336,6 +362,11 @@ static int reapProc(nsjconf_t* nsjconf, pid_t pid, bool should_wait = false) {
+ 	int status;
+ 
+ 	if (wait4(pid, &status, should_wait ? 0 : WNOHANG, NULL) == pid) {
++		if (!brokerSyncGate(
++		        nsjconf->broker_sync_ready_fd, nsjconf->broker_sync_ack_fd, "E\n", 'C')) {
++			LOG_E("Post-exit broker sync failed for pid=%d; aborting", pid);
++			_exit(0xff);
++		}
+ 		if (nsjconf->use_cgroupv2) {
+ 			cgroup2::finishFromParent(nsjconf, pid);
+ 		} else {
+@@ -437,6 +468,18 @@ static bool initParent(nsjconf_t* nsjconf, pid_t pid, int pipefd) {
+ 		LOG_E("Couldn't initialize user namespace for pid=%d", pid);
+ 		return false;
+ 	}
++	if (!brokerSyncGate(nsjconf->broker_sync_ready_fd, nsjconf->broker_sync_ack_fd,
++	        std::to_string(pid) + "\n", 'G')) {
++		kill(pid, SIGKILL);
++		int st = 0;
++		TEMP_FAILURE_RETRY(waitpid(pid, &st, 0));
++		if (nsjconf->use_cgroupv2) {
++			cgroup2::finishFromParent(nsjconf, pid);
++		} else {
++			cgroup::finishFromParent(nsjconf, pid);
++		}
++		return false;
++	}
+ 	if (!util::writeToFd(pipefd, &kSubprocDoneChar, sizeof(kSubprocDoneChar))) {
+ 		LOG_E("Couldn't signal the new process via a socketpair");
+ 		return false;

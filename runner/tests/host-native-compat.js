@@ -6,6 +6,7 @@ const SRC_DIR = process.env.RUNNER_SRC_DIR
   : path.resolve(__dirname, '../src');
 
 const { RESULT_STATUS, executeJob } = require(path.join(SRC_DIR, 'executionEngine'));
+const { createBrokerExecutionEngine } = require(path.join(SRC_DIR, 'brokerExecutionEngine'));
 const { prepareJobsCgroupParent, verifyJobCgroupsRemoved } = require(path.join(SRC_DIR, 'cgroups'));
 const { DEFAULT_JOBS_DIR } = require(path.join(SRC_DIR, 'workspace'));
 
@@ -300,6 +301,132 @@ async function runHostNativeCompatSuite({
   };
 }
 
+async function runBrokerCompatSuite({
+  socketPath = process.env.COMPAT_BROKER_SOCKET || process.env.RUNNER_BROKER_SOCKET,
+  cases = HOST_NATIVE_COMPAT_CASES,
+} = {}) {
+  if (!socketPath) {
+    throw new Error('COMPAT_BROKER_SOCKET is required for broker compatibility mode');
+  }
+  const engine = createBrokerExecutionEngine({ socketPath });
+  const results = [];
+  try {
+    for (let i = 0; i < cases.length; i += 1) {
+      const spec = cases[i];
+      const res = await engine.executeJob({
+        language: spec.language,
+        sourceCode: spec.sourceCode,
+        testCases: [{ id: 'compat-0', stdin: spec.stdin }],
+        resourceProfile: 'azure-small',
+      });
+      if (res.cleanupFailed || res.resourceLimitFailed) {
+        throw new Error(`Broker cleanup/infra failure on "${spec.name}": ${res.error?.message || 'unknown'}`);
+      }
+      if (spec.requiresCompile && (!res.compile || res.compile.status !== RESULT_STATUS.SUCCESS)) {
+        throw new Error(`Broker compilation failed for "${spec.name}": ${JSON.stringify(res.compile)}`);
+      }
+      const exec = res.executions?.[0];
+      if (res.status !== RESULT_STATUS.SUCCESS || !exec || exec.status !== RESULT_STATUS.SUCCESS) {
+        throw new Error(`Broker execution failed for "${spec.name}": ${JSON.stringify(exec)}`);
+      }
+      const actualStdout = String(exec.stdout || '').trim();
+      if (actualStdout !== spec.expectedStdout) {
+        throw new Error(`Unexpected stdout for "${spec.name}": expected "${spec.expectedStdout}", got "${actualStdout}"`);
+      }
+      if (!Number.isSafeInteger(exec.durationMs) || exec.durationMs < 0) {
+        throw new Error(`Invalid durationMs telemetry for "${spec.name}": ${exec.durationMs}`);
+      }
+      if (exec.memoryPeakBytes !== null && exec.memoryPeakBytes !== undefined &&
+          (!Number.isSafeInteger(exec.memoryPeakBytes) || exec.memoryPeakBytes < 0)) {
+        throw new Error(`Invalid memoryPeakBytes telemetry for "${spec.name}": ${exec.memoryPeakBytes}`);
+      }
+      results.push({
+        id: spec.id,
+        name: spec.name,
+        language: spec.language,
+        durationMs: exec.durationMs,
+        memoryPeakBytes: exec.memoryPeakBytes ?? null,
+        compileMemoryPeakBytes: res.compile?.memoryPeakBytes ?? null,
+      });
+    }
+
+    // Verify control-channel cancellation + clean IDLE recovery
+    const ac = new AbortController();
+    let observedExecuting = false;
+    const cancelJobP = engine.executeJob({
+      language: 'python',
+      sourceCode: 'import time\ntime.sleep(4)\nprint("late")\n',
+      testCases: [{ id: 'cancel-0', stdin: '' }],
+      resourceProfile: 'azure-small',
+      abortSignal: ac.signal,
+    });
+    const pollUntil = Date.now() + 3000;
+    while (Date.now() < pollUntil) {
+      const st = await engine.getBrokerStatus();
+      if (
+        st.brokerConnected === true &&
+        st.cleanupFailed === false &&
+        typeof st.activeJobId === 'string' &&
+        st.activeJobId.length > 0 &&
+        st.brokerState === 'EXECUTING'
+      ) {
+        observedExecuting = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    if (!observedExecuting) {
+      ac.abort();
+      await cancelJobP.catch(() => {});
+      throw new Error('Cancellation test did not observe EXECUTING state with non-null activeJobId before abort');
+    }
+    ac.abort();
+    const cancelRes = await cancelJobP;
+    if (cancelRes.cleanupFailed) {
+      throw new Error(`Broker cancellation cleanup failed: ${cancelRes.error?.message || 'unknown'}`);
+    }
+    if (cancelRes.status === RESULT_STATUS.SUCCESS ||
+        String(cancelRes.executions?.[0]?.stdout || '').includes('late')) {
+      throw new Error(`Cancellation did not prevent natural completion: ${JSON.stringify(cancelRes)}`);
+    }
+    const postSt = await engine.getBrokerStatus();
+    if (
+      postSt.brokerConnected !== true ||
+      postSt.cleanupFailed !== false ||
+      postSt.brokerState !== 'IDLE' ||
+      postSt.activeJobId !== null
+    ) {
+      throw new Error(`Unexpected post-compat broker state: ${JSON.stringify(postSt)}`);
+    }
+
+    // Confirm subsequent normal execution succeeds after cancellation
+    const postCancelRes = await engine.executeJob({
+      language: 'python',
+      sourceCode: 'print("POST_CANCEL_OK")\n',
+      testCases: [{ id: 'post-cancel-0', stdin: '' }],
+      resourceProfile: 'azure-small',
+    });
+    if (
+      postCancelRes.cleanupFailed ||
+      postCancelRes.status !== RESULT_STATUS.SUCCESS ||
+      String(postCancelRes.executions?.[0]?.stdout || '').trim() !== 'POST_CANCEL_OK'
+    ) {
+      throw new Error(`Post-cancellation execution failed: ${JSON.stringify(postCancelRes)}`);
+    }
+
+    return {
+      total: cases.length + 2,
+      passed: results.length + 2,
+      results,
+    };
+  } finally {
+    const shutRes = await engine.shutdown({ drainTimeoutMs: 5000 });
+    if (!shutRes || shutRes.ok !== true || shutRes.cleanupFailed) {
+      throw new Error(`Broker engine shutdown failed: ${JSON.stringify(shutRes)}`);
+    }
+  }
+}
+
 if (require.main === module) {
   if (process.platform !== 'linux') {
     console.error(
@@ -308,7 +435,10 @@ if (require.main === module) {
     process.exit(1);
   }
 
-  runHostNativeCompatSuite()
+  const useBroker = process.argv.includes('--broker-mode') || Boolean(process.env.COMPAT_BROKER_SOCKET);
+  const runnerPromise = useBroker ? runBrokerCompatSuite() : runHostNativeCompatSuite();
+
+  runnerPromise
     .then((summary) => {
       for (const item of summary.results) {
         console.log(
@@ -327,4 +457,5 @@ if (require.main === module) {
 module.exports = {
   HOST_NATIVE_COMPAT_CASES,
   runHostNativeCompatSuite,
+  runBrokerCompatSuite,
 };

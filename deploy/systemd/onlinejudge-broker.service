@@ -1,0 +1,47 @@
+[Unit]
+Description=OnlineJudge Privileged Native Execution Broker
+Documentation=file:///opt/onlinejudge/deploy/README.md
+After=local-fs.target systemd-tmpfiles-setup.service
+Requires=onlinejudge.slice
+
+[Service]
+Type=notify
+NotifyAccess=main
+Slice=onlinejudge.slice
+User=oj-broker
+Group=oj-broker
+
+ExecStart=/opt/onlinejudge/current/bin/oj-broker
+
+Delegate=cpu memory pids
+OOMPolicy=continue
+
+# Retained capabilities are pending live minimization verification; systemd hardening does not contain a compromised CAP_SYS_ADMIN process.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL
+AmbientCapabilities=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL
+
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=no
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+LockPersonality=yes
+RestrictRealtime=yes
+
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+ReadOnlyPaths=/opt/onlinejudge/releases /opt/onlinejudge/current
+ReadWritePaths=/opt/onlinejudge/jobs /opt/onlinejudge/state /run/onlinejudge-broker
+InaccessiblePaths=-/opt/onlinejudge/env -/run/docker.sock -/var/run/docker.sock -/var/lib/docker -/root -/home
+
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

@@ -3,6 +3,7 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { createApp } = require('./src/app');
+const { createBrokerExecutionEngine } = require('./src/brokerExecutionEngine');
 const { getCgroupProfile, validateProductionServiceSubtree } = require('./src/cgroups');
 const { parseMaxConcurrentJobs } = require('./src/concurrency');
 const { RESOURCE_PROFILES, resolveResourceProfile } = require('./src/resourceLimits');
@@ -118,7 +119,7 @@ function createRunnerShutdownHandler({
           return;
         }
 
-        const cleanCheck = startupState && !startupState.verified
+        const cleanCheck = (startupState && (!startupState.verified || startupState.useBroker))
           ? { verified: true, skipped: true }
           : await verifyShutdownCleanFn();
 
@@ -167,18 +168,23 @@ const startupState = {
   cleanupFailed: false,
   reason: 'Startup cleanup verification pending',
   resourceProfile: null,
+  useBroker: false,
+  brokerEngine: null,
 };
 
 const app = createApp({
   getStartupCleanupVerified: () => startupState.verified,
   getCleanupFailed: () => startupState.cleanupFailed,
+  getBrokerEngine: () => startupState.brokerEngine,
   getResourceProfile: () =>
     startupState.resourceProfile !== null
       ? startupState.resourceProfile
       : resolveResourceProfile(),
   onCleanupFailure: async ({ reason, source, runnerInstanceId, jobId }) => {
     startupState.cleanupFailed = true;
-    await persistCleanupFailureState({ reason, source, runnerInstanceId, jobId });
+    if (!startupState.useBroker) {
+      await persistCleanupFailureState({ reason, source, runnerInstanceId, jobId });
+    }
   },
 });
 
@@ -188,26 +194,52 @@ function startRunnerServer({ env = process.env } = {}) {
   const resourceProfile = resolveResourceProfile(env.RUNNER_RESOURCE_PROFILE);
   parseMaxConcurrentJobs(env.RUNNER_MAX_CONCURRENT_JOBS, { resourceProfile });
   startupState.resourceProfile = resourceProfile;
+  const useBroker = bindConfig.isProduction || env.RUNNER_USE_BROKER === '1';
+  startupState.useBroker = useBroker;
 
-  verifyRunnerStartupEnvironment({ persistOnFailure: true, resourceProfile })
-    .then((res) => {
-      startupState.verified = Boolean(res.verified);
-      startupState.cleanupFailed = Boolean(res.cleanupFailed || res.persistentCleanupFailed);
-      startupState.reason = res.reason || null;
-      if (!startupState.verified) {
-        console.error(`CRITICAL: Runner startup verification failed closed: ${startupState.reason}`);
-      } else {
-        console.log(
-          `Runner startup verified clean (cleanedCgroups=${res.cleanedCgroups}, cleanedWorkspaces=${res.cleanedWorkspaces})`
-        );
-      }
-    })
-    .catch((err) => {
-      startupState.verified = false;
-      startupState.cleanupFailed = true;
-      startupState.reason = err?.message || 'Startup verification error';
-      console.error(`CRITICAL: Runner startup verification error: ${startupState.reason}`);
+  if (useBroker) {
+    const brokerEngine = createBrokerExecutionEngine({
+      socketPath: env.RUNNER_BROKER_SOCKET,
     });
+    startupState.brokerEngine = brokerEngine;
+    brokerEngine.getBrokerStatus()
+      .then((bStatus) => {
+        startupState.verified = Boolean(bStatus.brokerConnected && !bStatus.cleanupFailed && bStatus.brokerReady);
+        startupState.cleanupFailed = Boolean(bStatus.cleanupFailed);
+        startupState.reason = startupState.verified ? null : (bStatus.error || 'Native broker not yet ready');
+        if (!startupState.verified) {
+          console.error(`CRITICAL: Runner broker startup check failed closed: ${startupState.reason}`);
+        } else {
+          console.log(`Runner connected to native broker (state=${bStatus.brokerState})`);
+        }
+      })
+      .catch((err) => {
+        startupState.verified = false;
+        startupState.reason = err?.message || 'Native broker startup probe failed';
+        console.error(`CRITICAL: Runner broker startup probe error: ${startupState.reason}`);
+      });
+  } else {
+    startupState.brokerEngine = null;
+    verifyRunnerStartupEnvironment({ persistOnFailure: true, resourceProfile })
+      .then((res) => {
+        startupState.verified = Boolean(res.verified);
+        startupState.cleanupFailed = Boolean(res.cleanupFailed || res.persistentCleanupFailed);
+        startupState.reason = res.reason || null;
+        if (!startupState.verified) {
+          console.error(`CRITICAL: Runner startup verification failed closed: ${startupState.reason}`);
+        } else {
+          console.log(
+            `Runner startup verified clean (cleanedCgroups=${res.cleanedCgroups}, cleanedWorkspaces=${res.cleanedWorkspaces})`
+          );
+        }
+      })
+      .catch((err) => {
+        startupState.verified = false;
+        startupState.cleanupFailed = true;
+        startupState.reason = err?.message || 'Startup verification error';
+        console.error(`CRITICAL: Runner startup verification error: ${startupState.reason}`);
+      });
+  }
 
   const server = app.listen(bindConfig.port, bindConfig.host, () => {
     console.log(`Runner service listening on port ${bindConfig.port} (host=${bindConfig.host})`);
@@ -490,6 +522,19 @@ async function runRunnerStartupPreflight({
     createServerFn,
     timeoutMs: bindTimeoutMs,
   });
+
+  const useBroker =
+    bindConfig.isProduction ||
+    Boolean(env.RUNNER_BROKER_SOCKET) ||
+    env.RUNNER_USE_BROKER === '1';
+
+  if (useBroker) {
+    const brokerSock = (env.RUNNER_BROKER_SOCKET || '/run/onlinejudge-broker/broker.sock').trim();
+    if (!brokerSock.startsWith('/')) {
+      throw new Error(`Invalid RUNNER_BROKER_SOCKET path: ${brokerSock}`);
+    }
+    return { ok: true, bindConfig, resourceProfile, useBroker: true, brokerSocket: brokerSock };
+  }
 
   if (bindConfig.isProduction) {
     const baseDir = path.resolve(env.ONLINEJUDGE_BASE_DIR || '/opt/onlinejudge/current');

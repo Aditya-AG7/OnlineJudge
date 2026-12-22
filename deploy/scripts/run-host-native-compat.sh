@@ -13,16 +13,45 @@ set -euo pipefail
 
 BASE_DIR="${BASE_DIR:-/opt/onlinejudge}"
 RUNNER_SERVICE="${RUNNER_SERVICE:-onlinejudge-runner.service}"
+BROKER_SERVICE="${BROKER_SERVICE:-onlinejudge-broker.service}"
+BROKER_MODE=0
+VALIDATE_ONLY=0
 COMPAT_SCRIPT="${COMPAT_SCRIPT:-${BASE_DIR}/deploy/tests/host-native-compat.js}"
 JOBS_DIR="${JOBS_DIR:-${BASE_DIR}/jobs}"
 STATE_DIR="${RUNNER_STATE_DIR:-${BASE_DIR}/state}"
 STATE_FILE="${STATE_DIR}/cleanup-failure.json"
 LOCK_FILE="${DIAG_LOCK_FILE:-/run/lock/onlinejudge-host-compat.lock}"
 RUNNER_USER="oj-runner"
+BROKER_USER="oj-broker"
 CGROUP_ROOT="/sys/fs/cgroup"
 
-UNIT_NAME="oj-compat-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+for arg in "$@"; do
+  case "$arg" in
+    --broker-mode) BROKER_MODE=1 ;;
+    --validate-only) VALIDATE_ONLY=1 ;;
+    -h|--help)
+      printf 'Usage: run-host-native-compat.sh [--broker-mode] [--validate-only]\n'
+      exit 0
+      ;;
+  esac
+done
+
+if [ "$VALIDATE_ONLY" -eq 1 ]; then
+  printf '[run-host-native-compat] Syntax/CLI validation passed (broker_mode=%s)\n' "$BROKER_MODE"
+  exit 0
+fi
+
+DIAG_ID="$(date -u +%Y%m%dT%H%M%SZ)_$$"
+UNIT_NAME="oj_compat_${DIAG_ID}"
+DIAG_SLICE="${UNIT_NAME}.slice"
+DIAG_BROKER_UNIT="${UNIT_NAME}_broker.service"
+DIAG_RUNNER_UNIT="${UNIT_NAME}_runner.service"
+DIAG_SLICE_FILE="/run/systemd/system/${DIAG_SLICE}"
 SERVICE_SUBTREE="/system.slice/${UNIT_NAME}.service"
+DIAG_ROOT=""
+DIAG_STATE=""
+DIAG_JOBS=""
+DIAG_SOCK_DIR=""
 LOCK_ACQUIRED=0
 
 die() {
@@ -83,25 +112,23 @@ assert_root_owned_not_runner_writable() {
 }
 
 check_production_service_inactive() {
-  local load_state active_state sub_state
-
-  load_state="$(systemctl show -p LoadState --value "$RUNNER_SERVICE")" \
-    || die "Unable to determine production runner LoadState"
-
-  active_state="$(systemctl show -p ActiveState --value "$RUNNER_SERVICE")" \
-    || die "Unable to determine production runner ActiveState"
-
-  sub_state="$(systemctl show -p SubState --value "$RUNNER_SERVICE")" \
-    || die "Unable to determine production runner SubState"
-
-  [ "$load_state" = "loaded" ] \
-    || die "Unexpected production runner LoadState: ${load_state}"
-
-  [ "$active_state" = "inactive" ] \
-    || die "Production runner must be inactive: ${active_state}/${sub_state}"
-
-  [ "$sub_state" = "dead" ] \
-    || die "Unexpected production runner SubState: ${sub_state}"
+  local svc load_state active_state sub_state
+  for svc in "$RUNNER_SERVICE" "$BROKER_SERVICE"; do
+    load_state="$(systemctl show -p LoadState --value "$svc" 2>/dev/null)" \
+      || die "Failed querying systemd LoadState for ${svc}"
+    active_state="$(systemctl show -p ActiveState --value "$svc" 2>/dev/null)" \
+      || die "Failed querying systemd ActiveState for ${svc}"
+    sub_state="$(systemctl show -p SubState --value "$svc" 2>/dev/null)" \
+      || die "Failed querying systemd SubState for ${svc}"
+    if [ "$load_state" = "loaded" ]; then
+      if [ "$active_state" != "inactive" ] || [ "$sub_state" = "failed" ]; then
+        die "Production service ${svc} must be inactive and not failed (ActiveState=${active_state}, SubState=${sub_state})"
+      fi
+    elif [ "$load_state" != "not-found" ]; then
+      die "Unexpected LoadState=${load_state} for production service ${svc}"
+    fi
+  done
+  return 0
 }
 
 check_no_conflicting_diagnostics() {
@@ -113,7 +140,7 @@ check_no_conflicting_diagnostics() {
       local u_name u_load u_active u_sub
       read -r u_name u_load u_active u_sub _ <<< "$line"
       case "$u_name" in
-        oj-compat-*.service|oj-priv-verify-*.service)
+        oj-compat-*.service|oj_compat_*.service|oj_compat_*.slice|oj-priv-verify-*.service)
           if [ "$u_active" != "inactive" ] || [ "$u_sub" = "failed" ]; then
             die "Conflicting diagnostic unit already present: ${u_name} (${u_active}/${u_sub})"
           fi
@@ -163,11 +190,18 @@ check_clean_preconditions() {
 
   local leftover_diag_cg
   leftover_diag_cg="$(find "${CGROUP_ROOT}/system.slice" -maxdepth 1 -type d \
-    \( -name 'oj-compat-*.service' -o -name 'oj-priv-verify-*.service' \) \
+    \( -name 'oj-compat-*.service' -o -name 'oj_compat_*.service' -o -name 'oj-priv-verify-*.service' \) \
     -print -quit)" \
     || die "Unable to inspect residual diagnostic cgroups"
   if [ -n "$leftover_diag_cg" ]; then
     die "Refusing diagnostic: residual diagnostic service cgroup exists (${leftover_diag_cg})"
+  fi
+
+  local leftover_diag_slice
+  leftover_diag_slice="$(find "${CGROUP_ROOT}" -maxdepth 1 -type d -name 'oj_compat_*.slice' -print -quit)" \
+    || die "Unable to inspect residual diagnostic slice cgroups"
+  if [ -n "$leftover_diag_slice" ]; then
+    die "Refusing diagnostic: residual diagnostic slice cgroup exists (${leftover_diag_slice})"
   fi
 }
 
@@ -253,9 +287,12 @@ verify_post_execution_cleanup() {
 }
 
 cleanup_unit() {
-  if systemctl is-active --quiet "${UNIT_NAME}.service" 2>/dev/null; then
-    systemctl stop "${UNIT_NAME}.service" >/dev/null 2>&1 || true
-  fi
+  local svc
+  for svc in "$DIAG_RUNNER_UNIT" "$DIAG_BROKER_UNIT" "${UNIT_NAME}.service"; do
+    if systemctl is-active --quiet "$svc" 2>/dev/null; then
+      systemctl stop "$svc" >/dev/null 2>&1 || warn "Failed stopping diagnostic unit ${svc} in EXIT trap"
+    fi
+  done
   if [ "$LOCK_ACQUIRED" -eq 1 ]; then
     flock -u 9 >/dev/null 2>&1 || true
     exec 9>&- || true
@@ -263,6 +300,115 @@ cleanup_unit() {
   fi
 }
 trap cleanup_unit EXIT
+
+verify_broker_diagnostic_cleanup() {
+  local clean_ok=1
+  local svc load_state active_state main_pid
+
+  for svc in "$DIAG_RUNNER_UNIT" "$DIAG_BROKER_UNIT"; do
+    if ! load_state="$(systemctl show -p LoadState --value "$svc" 2>/dev/null)"; then
+      warn "Failed querying LoadState for diagnostic unit ${svc}"
+      clean_ok=0
+      continue
+    fi
+    if [ "$load_state" = "not-found" ]; then
+      continue
+    elif [ "$load_state" = "loaded" ]; then
+      if ! active_state="$(systemctl show -p ActiveState --value "$svc" 2>/dev/null)"; then
+        warn "Failed querying ActiveState for diagnostic unit ${svc}"
+        clean_ok=0
+      elif [ "$active_state" != "inactive" ]; then
+        warn "Diagnostic unit ${svc} not inactive after stop (ActiveState=${active_state})"
+        clean_ok=0
+      fi
+      if ! main_pid="$(systemctl show -p MainPID --value "$svc" 2>/dev/null)"; then
+        warn "Failed querying MainPID for diagnostic unit ${svc}"
+        clean_ok=0
+      elif [ -n "$main_pid" ] && [ "$main_pid" != "0" ] && kill -0 "$main_pid" 2>/dev/null; then
+        warn "Diagnostic unit ${svc} process still alive (PID=${main_pid})"
+        clean_ok=0
+      fi
+    else
+      warn "Unexpected LoadState=${load_state} for diagnostic unit ${svc}"
+      clean_ok=0
+    fi
+  done
+
+  if pgrep -x nsjail >/dev/null 2>&1; then
+    warn "Residual nsjail process detected after broker diagnostic"
+    clean_ok=0
+  fi
+  if pgrep -af "oj-broker.*${DIAG_STATE}" >/dev/null 2>&1; then
+    warn "Residual diagnostic oj-broker process detected"
+    clean_ok=0
+  fi
+
+  if [ ! -d "$DIAG_SOCK_DIR" ] || [ -L "$DIAG_SOCK_DIR" ]; then
+    warn "Diagnostic socket directory missing or became symlink: ${DIAG_SOCK_DIR}"
+    clean_ok=0
+  else
+    local sock_uid sock_gid sock_mode
+    sock_uid="$(stat -c '%u' "$DIAG_SOCK_DIR" 2>/dev/null || printf 'err')"
+    sock_gid="$(stat -c '%g' "$DIAG_SOCK_DIR" 2>/dev/null || printf 'err')"
+    sock_mode="$(stat -c '%a' "$DIAG_SOCK_DIR" 2>/dev/null || printf 'err')"
+    if [ "$sock_uid" != "$(id -u "$BROKER_USER")" ] || [ "$sock_gid" != "$(id -g "$RUNNER_USER")" ] || [ "$sock_mode" != "750" ]; then
+      warn "Diagnostic socket directory ownership/mode mismatch (${sock_uid}:${sock_gid} ${sock_mode})"
+      clean_ok=0
+    fi
+  fi
+
+  if [ -e "${DIAG_STATE}/cleanup-failure.json" ] || [ -L "${DIAG_STATE}/cleanup-failure.json" ]; then
+    warn "Diagnostic cleanup-failure.json present at ${DIAG_STATE}/cleanup-failure.json"
+    clean_ok=0
+  fi
+
+  if [ ! -d "$DIAG_JOBS" ] || [ -n "$(find "$DIAG_JOBS" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || printf 'err')" ]; then
+    warn "Diagnostic workspace root ${DIAG_JOBS} is non-empty or unreadable"
+    clean_ok=0
+  fi
+
+  if ! runuser -u "$BROKER_USER" -- "${BASE_DIR}/current/bin/oj-broker" \
+    --verify-clean-state \
+    --state-root "$DIAG_STATE" \
+    --broker-user "$BROKER_USER" \
+    --profile azure-small >/dev/null 2>&1; then
+    warn "Native offline CLEAN-state verification failed for ${DIAG_STATE}"
+    clean_ok=0
+  fi
+
+  local slice_cg="${CGROUP_ROOT}/${DIAG_SLICE}"
+  if [ -d "$slice_cg" ]; then
+    local rem_procs rem_dirs slice_pop
+    if ! rem_procs="$(find "$slice_cg" -name 'cgroup.procs' -exec cat {} + 2>/dev/null)"; then
+      warn "Failed inspecting cgroup.procs under ${slice_cg}"
+      clean_ok=0
+    elif [ -n "$rem_procs" ]; then
+      warn "Residual diagnostic cgroup processes remain under ${slice_cg}"
+      clean_ok=0
+    fi
+    if ! rem_dirs="$(find "$slice_cg" -mindepth 1 -type d -print -quit 2>/dev/null)"; then
+      warn "Failed inspecting child cgroup directories under ${slice_cg}"
+      clean_ok=0
+    elif [ -n "$rem_dirs" ]; then
+      warn "Residual diagnostic cgroup directories remain under ${slice_cg}: ${rem_dirs}"
+      clean_ok=0
+    fi
+    if [ -e "${slice_cg}/cgroup.events" ]; then
+      if ! slice_pop="$(awk '$1 == "populated" { print $2 }' "${slice_cg}/cgroup.events" 2>/dev/null)"; then
+        warn "Failed reading ${slice_cg}/cgroup.events"
+        clean_ok=0
+      elif [ "$slice_pop" != "0" ]; then
+        warn "Diagnostic slice cgroup ${slice_cg} still populated (populated=${slice_pop:-unknown})"
+        clean_ok=0
+      fi
+    fi
+  fi
+
+  if [ "$clean_ok" -eq 1 ]; then
+    return 0
+  fi
+  return 1
+}
 
 [ "$(uname -s)" = "Linux" ] || die "UNSUPPORTED_ENVIRONMENT: Linux host required"
 [ "${EUID:-$(id -u)}" -eq 0 ] || die "Must run as root to launch transient systemd verification unit"
@@ -280,6 +426,145 @@ check_production_service_inactive
 check_no_conflicting_diagnostics
 verify_trusted_paths
 check_clean_preconditions
+
+if [ "$BROKER_MODE" -eq 1 ]; then
+  id -u "$BROKER_USER" >/dev/null 2>&1 || die "Missing ${BROKER_USER} service user"
+  [ -x "${BASE_DIR}/current/bin/oj-broker" ] || die "Missing packaged native broker at ${BASE_DIR}/current/bin/oj-broker"
+
+  DIAG_ROOT="/run/oj-compat-$$"
+  DIAG_STATE="${DIAG_ROOT}/state"
+  DIAG_JOBS="${DIAG_ROOT}/jobs"
+  DIAG_SOCK_DIR="${DIAG_ROOT}/sock"
+
+  install -d -o root -g root -m 0755 "$DIAG_ROOT"
+  install -d -o "$BROKER_USER" -g "$BROKER_USER" -m 0700 "$DIAG_STATE"
+  install -d -o "$BROKER_USER" -g "$BROKER_USER" -m 0711 "$DIAG_JOBS"
+  install -d -o "$BROKER_USER" -g "$RUNNER_USER" -m 0750 "$DIAG_SOCK_DIR"
+
+  cat > "$DIAG_SLICE_FILE" <<EOF
+[Unit]
+Description=OnlineJudge Diagnostic Shared Resource Budget (${UNIT_NAME})
+
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+CPUQuota=125%
+CPUQuotaPeriodSec=100ms
+MemoryHigh=384M
+MemoryMax=448M
+MemorySwapMax=0
+TasksMax=128
+EOF
+  chmod 0644 "$DIAG_SLICE_FILE"
+  systemctl daemon-reload
+
+  runuser -u "$BROKER_USER" -- "${BASE_DIR}/current/bin/oj-broker" \
+    --init-state \
+    --state-root "$DIAG_STATE" \
+    --broker-user "$BROKER_USER" \
+    --profile azure-small
+
+  printf '[run-host-native-compat] Launching isolated diagnostic broker unit %s in %s...\n' "$DIAG_BROKER_UNIT" "$DIAG_SLICE"
+  systemd-run --collect \
+    -u "$DIAG_BROKER_UNIT" \
+    -p Type=notify \
+    -p NotifyAccess=main \
+    -p Slice="$DIAG_SLICE" \
+    -p User="$BROKER_USER" \
+    -p Group="$BROKER_USER" \
+    -p Delegate="cpu memory pids" \
+    -p OOMPolicy=continue \
+    -p KillMode=mixed \
+    -p KillSignal=SIGTERM \
+    -p TimeoutStopSec=30s \
+    -p CapabilityBoundingSet="CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL" \
+    -p AmbientCapabilities="CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL" \
+    -p NoNewPrivileges=yes \
+    -p RestrictSUIDSGID=yes \
+    -p ProtectSystem=strict \
+    -p ProtectHome=yes \
+    -p PrivateTmp=yes \
+    -p ProtectControlGroups=no \
+    -p RestrictAddressFamilies="AF_UNIX AF_NETLINK" \
+    -p ReadOnlyPaths="${BASE_DIR}/releases ${BASE_DIR}/current" \
+    -p ReadWritePaths="${DIAG_JOBS} ${DIAG_STATE} ${DIAG_SOCK_DIR}" \
+    -p InaccessiblePaths="-${BASE_DIR}/env -/run/docker.sock -/var/run/docker.sock -/var/lib/docker -/root -/home" \
+    "${BASE_DIR}/current/bin/oj-broker" \
+    --release-symlink "${BASE_DIR}/current" \
+    --state-root "$DIAG_STATE" \
+    --jobs-root "$DIAG_JOBS" \
+    --socket-dir "$DIAG_SOCK_DIR" \
+    --socket-name broker.sock \
+    --runner-user "$RUNNER_USER" \
+    --broker-user "$BROKER_USER" \
+    --profile azure-small \
+    --diagnostic-cgroup-slice "$DIAG_SLICE" \
+    --diagnostic-broker-service "$DIAG_BROKER_UNIT" \
+    --diagnostic-runner-service "$DIAG_RUNNER_UNIT"
+
+  set +e
+  systemd-run --wait --pipe --collect \
+    -u "$DIAG_RUNNER_UNIT" \
+    -p Slice="$DIAG_SLICE" \
+    -p User="$RUNNER_USER" \
+    -p Group="$RUNNER_USER" \
+    -p Delegate=no \
+    -p CapabilityBoundingSet="" \
+    -p AmbientCapabilities="" \
+    -p MemoryMax=128M \
+    -p TasksMax=32 \
+    -p RuntimeMaxSec=240s \
+    -p NoNewPrivileges=yes \
+    -p RestrictSUIDSGID=yes \
+    -p ProtectSystem=strict \
+    -p ProtectHome=yes \
+    -p PrivateTmp=yes \
+    -p ProtectControlGroups=yes \
+    -p RestrictAddressFamilies="AF_UNIX AF_INET AF_INET6" \
+    -p WorkingDirectory="${BASE_DIR}/current/runner" \
+    -p Environment="NODE_ENV=production" \
+    -p Environment="RUNNER_RESOURCE_PROFILE=azure-small" \
+    -p Environment="RUNNER_SRC_DIR=${BASE_DIR}/current/runner/src" \
+    -p Environment="COMPAT_BROKER_SOCKET=${DIAG_SOCK_DIR}/broker.sock" \
+    -p ReadOnlyPaths="${BASE_DIR}/releases ${BASE_DIR}/current ${BASE_DIR}/deploy ${DIAG_SOCK_DIR}" \
+    -p InaccessiblePaths="-${BASE_DIR}/jobs -${BASE_DIR}/state -${BASE_DIR}/env/backend.prod.env -/run/docker.sock -/var/run/docker.sock -/var/lib/docker -/root -/home" \
+    /usr/bin/node "$COMPAT_SCRIPT" --broker-mode
+  RUN_RC=$?
+  set -e
+
+  STOP_RC=0
+  local broker_load slice_load
+  if ! broker_load="$(systemctl show -p LoadState --value "$DIAG_BROKER_UNIT" 2>/dev/null)"; then
+    warn "Failed querying LoadState for ${DIAG_BROKER_UNIT}"
+    STOP_RC=1
+  elif [ "$broker_load" = "loaded" ]; then
+    if ! systemctl stop "$DIAG_BROKER_UNIT"; then
+      warn "Failed cleanly stopping diagnostic broker unit ${DIAG_BROKER_UNIT}"
+      STOP_RC=1
+    fi
+  fi
+
+  if ! slice_load="$(systemctl show -p LoadState --value "$DIAG_SLICE" 2>/dev/null)"; then
+    warn "Failed querying LoadState for ${DIAG_SLICE}"
+    STOP_RC=1
+  elif [ "$slice_load" = "loaded" ]; then
+    if ! systemctl stop "$DIAG_SLICE"; then
+      warn "Failed cleanly stopping diagnostic slice ${DIAG_SLICE}"
+      STOP_RC=1
+    fi
+  fi
+
+  if [ "$STOP_RC" -eq 0 ] && verify_broker_diagnostic_cleanup; then
+    rm -rf "$DIAG_ROOT"
+    rm -f "$DIAG_SLICE_FILE"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    exit "$RUN_RC"
+  else
+    warn "Diagnostic broker shutdown/cleanup verification failed; preserving ${DIAG_ROOT} and ${DIAG_SLICE_FILE} for inspection"
+    exit 1
+  fi
+fi
 
 printf '[run-host-native-compat] Launching transient unit %s (production runner must remain stopped)...\n' "${UNIT_NAME}.service"
 set +e

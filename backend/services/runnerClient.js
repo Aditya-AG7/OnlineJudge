@@ -326,6 +326,9 @@ function validateStatusResponseSchema(data) {
     (data.jobs_started !== undefined && (!Number.isInteger(data.jobs_started) || data.jobs_started < 0)) ||
     (data.runner_instance_id !== undefined && data.runner_instance_id !== null && typeof data.runner_instance_id !== 'string') ||
     (data.recent_request_status !== undefined && typeof data.recent_request_status !== 'string') ||
+    (data.broker_connected !== undefined && typeof data.broker_connected !== 'boolean') ||
+    (data.broker_ready !== undefined && typeof data.broker_ready !== 'boolean') ||
+    (data.broker_state !== undefined && data.broker_state !== null && typeof data.broker_state !== 'string') ||
     (data.resource_profile !== undefined &&
       data.resource_profile !== 'standard' &&
       data.resource_profile !== 'azure-small')
@@ -344,6 +347,9 @@ function validateStatusResponseSchema(data) {
     accepting_jobs: data.accepting_jobs,
     recent_request_status: data.recent_request_status || 'unknown',
     resource_profile: data.resource_profile || null,
+    ...(data.broker_connected !== undefined ? { broker_connected: data.broker_connected } : {}),
+    ...(data.broker_ready !== undefined ? { broker_ready: data.broker_ready } : {}),
+    ...(data.broker_state !== undefined ? { broker_state: data.broker_state } : {}),
   };
 }
 

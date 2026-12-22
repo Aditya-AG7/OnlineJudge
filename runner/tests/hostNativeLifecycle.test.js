@@ -262,23 +262,48 @@ test('Graceful shutdown stops new admissions, aborts active job, verifies cleanu
 
 test('Host-native systemd unit, installer, and Compose files preserve required isolation boundaries', async () => {
   const repoRoot = path.resolve(__dirname, '../..');
-  const [unitText, installerText, composeProdText, composeVerifyText] = await Promise.all([
+  const [unitText, brokerUnitText, sliceText, tmpfilesText, installerText, composeProdText, composeVerifyText] = await Promise.all([
     fs.readFile(path.join(repoRoot, 'deploy/systemd/onlinejudge-runner.service'), 'utf8'),
+    fs.readFile(path.join(repoRoot, 'deploy/systemd/onlinejudge-broker.service'), 'utf8'),
+    fs.readFile(path.join(repoRoot, 'deploy/systemd/onlinejudge.slice'), 'utf8'),
+    fs.readFile(path.join(repoRoot, 'deploy/tmpfiles/onlinejudge-broker.conf'), 'utf8'),
     fs.readFile(path.join(repoRoot, 'deploy/scripts/install-runner.sh'), 'utf8'),
     fs.readFile(path.join(repoRoot, 'docker-compose.prod.yml'), 'utf8'),
     fs.readFile(path.join(repoRoot, 'deploy/docker-compose.verify.yml'), 'utf8'),
   ]);
 
-  assert.match(unitText, /Delegate=cpu memory pids/);
+  // Unprivileged HTTP runner service
+  assert.match(unitText, /Delegate=no/);
   assert.match(unitText, /User=oj-runner/);
+  assert.match(unitText, /Slice=onlinejudge\.slice/);
+  assert.match(unitText, /Wants=onlinejudge-broker\.service/);
+  assert.match(unitText, /CapabilityBoundingSet=$/m);
+  assert.match(unitText, /AmbientCapabilities=$/m);
+  assert.match(unitText, /MemoryMax=128M/);
+  assert.match(unitText, /TasksMax=32/);
   assert.match(unitText, /NoNewPrivileges=yes/);
-  assert.match(unitText, /ProtectControlGroups=no/);
-  assert.match(unitText, /InaccessiblePaths=.*backend\.prod\.env.*docker\.sock/);
+  assert.match(unitText, /ProtectControlGroups=yes/);
+  assert.match(unitText, /InaccessiblePaths=.*\/opt\/onlinejudge\/jobs.*\/opt\/onlinejudge\/state.*backend\.prod\.env.*docker\.sock/);
   assert.match(unitText, /Restart=no/);
   assert.match(unitText, /ExecStartPre=\/usr\/bin\/node \/opt\/onlinejudge\/current\/runner\/server\.js --preflight/);
-  assert.match(unitText, /RUNNER_STATE_DIR=\/opt\/onlinejudge\/state/);
-  assert.match(unitText, /ReadWritePaths=\/opt\/onlinejudge\/jobs \/opt\/onlinejudge\/state/);
+  assert.match(unitText, /RUNNER_BROKER_SOCKET=\/run\/onlinejudge-broker\/broker\.sock/);
   assert.doesNotMatch(unitText, /\/opt\/onlinejudge\/repo/);
+
+  // Privileged native broker service + shared slice + tmpfiles
+  assert.match(brokerUnitText, /Type=notify/);
+  assert.match(brokerUnitText, /User=oj-broker/);
+  assert.match(brokerUnitText, /Slice=onlinejudge\.slice/);
+  assert.match(brokerUnitText, /Delegate=cpu memory pids/);
+  assert.match(brokerUnitText, /OOMPolicy=continue/);
+  assert.match(brokerUnitText, /ProtectControlGroups=no/);
+  assert.match(brokerUnitText, /ReadWritePaths=\/opt\/onlinejudge\/jobs \/opt\/onlinejudge\/state \/run\/onlinejudge-broker/);
+  assert.match(brokerUnitText, /InaccessiblePaths=.*\/opt\/onlinejudge\/env.*docker\.sock/);
+  assert.match(sliceText, /CPUQuota=125%/);
+  assert.match(sliceText, /MemoryHigh=384M/);
+  assert.match(sliceText, /MemoryMax=448M/);
+  assert.match(sliceText, /MemorySwapMax=0/);
+  assert.match(sliceText, /TasksMax=128/);
+  assert.match(tmpfilesText, /d \/run\/onlinejudge-broker 0750 oj-broker oj-runner -/);
 
   assert.match(installerText, /@sha256:/);
   assert.match(installerText, /--rollback/);
@@ -289,7 +314,8 @@ test('Host-native systemd unit, installer, and Compose files preserve required i
   assert.match(installerText, /verify_installation_hierarchy/);
   assert.match(installerText, /verify_root_owned_nonwritable_path/);
   assert.match(installerText, /manifest\.json/);
-  assert.match(installerText, /No previous host-native release exists yet/);
+  assert.match(installerText, /--downgrade-legacy/);
+  assert.match(installerText, /verify_clean_host_state_for_migration/);
 
   assert.doesNotMatch(composeProdText, /^\s*runner:\s*$/m);
   assert.match(composeProdText, /RUNNER_BASE_URL=\$\{RUNNER_BASE_URL:-http:\/\/172\.30\.241\.1:8080\}/);
@@ -589,22 +615,19 @@ test('verifyBindHostInterface and runRunnerStartupPreflight verify real TCP bind
       /must not bind indiscriminately/
     );
 
-    // 14. Missing nsjail binary / missing directory remain rejected
+    // 14. Production broker preflight rejects invalid relative RUNNER_BROKER_SOCKET
     await assert.rejects(
       runRunnerStartupPreflight({
         env: {
           NODE_ENV: 'production',
           RUNNER_HOST: '172.30.241.1',
           PORT: '8080',
-          ONLINEJUDGE_BASE_DIR: currentDir,
-          JOBS_DIR: jobsDir,
-          RUNNER_STATE_DIR: stateDir,
-          NSJAIL_BIN: path.join(currentDir, 'bin', 'missing-nsjail'),
+          RUNNER_BROKER_SOCKET: 'relative/broker.sock',
         },
         interfacesFn: ifacesWithoutBridge,
         createServerFn: createMockSocketFactory().createServerFn,
       }),
-      /ENOENT|EACCES/
+      /Invalid RUNNER_BROKER_SOCKET path/
     );
 
     // 15. Supported development configurations remain functional
@@ -674,10 +697,7 @@ test('verifyBindHostInterface and runRunnerStartupPreflight verify real TCP bind
       NODE_ENV: 'production',
       RUNNER_HOST: '127.0.0.1',
       PORT: '8080',
-      ONLINEJUDGE_BASE_DIR: path.join(tmpBase, 'nonexistent-dir'),
-      JOBS_DIR: jobsDir,
-      RUNNER_STATE_DIR: stateDir,
-      NSJAIL_BIN: nsjailPath,
+      RUNNER_BROKER_SOCKET: 'relative/broker.sock',
     });
     assert.equal(cliSubFail.code, 1);
     assert.match(cliSubFail.stderr, /Runner preflight failed:/);
@@ -1189,19 +1209,22 @@ test('verifyRunnerStartupEnvironment marks cleanupFailed=true and persists state
 });
 
 test('runRunnerStartupPreflight and systemd template enforce azure-small profile, concurrency=1, and conflict detection', async () => {
-  const unitText = await fs.readFile(
-    path.resolve(__dirname, '../../deploy/systemd/onlinejudge-runner.service'),
-    'utf8'
-  );
+  const [unitText, brokerUnitText, sliceText] = await Promise.all([
+    fs.readFile(path.resolve(__dirname, '../../deploy/systemd/onlinejudge-runner.service'), 'utf8'),
+    fs.readFile(path.resolve(__dirname, '../../deploy/systemd/onlinejudge-broker.service'), 'utf8'),
+    fs.readFile(path.resolve(__dirname, '../../deploy/systemd/onlinejudge.slice'), 'utf8'),
+  ]);
   assert.match(unitText, /^Environment=RUNNER_RESOURCE_PROFILE=azure-small$/m);
   assert.match(unitText, /^Environment=RUNNER_MAX_CONCURRENT_JOBS=1$/m);
-  assert.match(unitText, /^MemoryHigh=384M$/m);
-  assert.match(unitText, /^MemoryMax=448M$/m);
-  assert.match(unitText, /^MemorySwapMax=0$/m);
-  assert.match(unitText, /^CPUQuota=125%$/m);
-  assert.match(unitText, /^CPUQuotaPeriodSec=100ms$/m);
-  assert.match(unitText, /^TasksMax=128$/m);
-  assert.match(unitText, /^OOMPolicy=continue$/m);
+  assert.match(unitText, /^MemoryMax=128M$/m);
+  assert.match(unitText, /^TasksMax=32$/m);
+  assert.match(sliceText, /^MemoryHigh=384M$/m);
+  assert.match(sliceText, /^MemoryMax=448M$/m);
+  assert.match(sliceText, /^MemorySwapMax=0$/m);
+  assert.match(sliceText, /^CPUQuota=125%$/m);
+  assert.match(sliceText, /^CPUQuotaPeriodSec=100ms$/m);
+  assert.match(sliceText, /^TasksMax=128$/m);
+  assert.match(brokerUnitText, /^OOMPolicy=continue$/m);
 
   const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-az-preflight-'));
   try {
@@ -1238,18 +1261,13 @@ test('runRunnerStartupPreflight and systemd template enforce azure-small profile
         PORT: '8080',
         RUNNER_RESOURCE_PROFILE: 'azure-small',
         RUNNER_MAX_CONCURRENT_JOBS: '1',
-        CGROUP_PROFILE: 'ec2',
-        EC2_CGROUP_SERVICE_PATH: serviceSubtree,
-        ONLINEJUDGE_BASE_DIR: currentDir,
-        JOBS_DIR: jobsDir,
-        RUNNER_STATE_DIR: stateDir,
-        NSJAIL_BIN: nsjailPath,
       },
       interfacesFn: () => ({}),
       createServerFn: okSocket,
-      cgroupRoot: cgRoot,
     });
     assert.equal(okRes.resourceProfile, 'azure-small');
+    assert.equal(okRes.useBroker, true);
+    assert.equal(okRes.brokerSocket, '/run/onlinejudge-broker/broker.sock');
 
     // Invalid concurrency under azure-small must reject preflight
     await assert.rejects(
@@ -1260,40 +1278,27 @@ test('runRunnerStartupPreflight and systemd template enforce azure-small profile
           PORT: '8080',
           RUNNER_RESOURCE_PROFILE: 'azure-small',
           RUNNER_MAX_CONCURRENT_JOBS: '2',
-          ONLINEJUDGE_BASE_DIR: currentDir,
-          JOBS_DIR: jobsDir,
-          RUNNER_STATE_DIR: stateDir,
-          NSJAIL_BIN: nsjailPath,
         },
         interfacesFn: () => ({}),
         createServerFn: okSocket,
-        cgroupRoot: cgRoot,
       }),
       /azure-small profile requires RUNNER_MAX_CONCURRENT_JOBS=1/
     );
 
-    // EnvironmentFile override to standard under 448M systemd memory.max must fail preflight
-    await assert.rejects(
-      runRunnerStartupPreflight({
-        env: {
-          NODE_ENV: 'production',
-          RUNNER_HOST: '172.30.241.1',
-          PORT: '8080',
-          RUNNER_RESOURCE_PROFILE: 'standard',
-          RUNNER_MAX_CONCURRENT_JOBS: '1',
-          CGROUP_PROFILE: 'ec2',
-          EC2_CGROUP_SERVICE_PATH: serviceSubtree,
-          ONLINEJUDGE_BASE_DIR: currentDir,
-          JOBS_DIR: jobsDir,
-          RUNNER_STATE_DIR: stateDir,
-          NSJAIL_BIN: nsjailPath,
-        },
-        interfacesFn: () => ({}),
-        createServerFn: okSocket,
-        cgroupRoot: cgRoot,
-      }),
-      /Conflicting configuration: RUNNER_RESOURCE_PROFILE=standard/
-    );
+    // Production broker mode without RUNNER_BROKER_SOCKET defaults to /run/onlinejudge-broker/broker.sock
+    const defaultSockRes = await runRunnerStartupPreflight({
+      env: {
+        NODE_ENV: 'production',
+        RUNNER_HOST: '172.30.241.1',
+        PORT: '8080',
+        RUNNER_RESOURCE_PROFILE: 'azure-small',
+        RUNNER_MAX_CONCURRENT_JOBS: '1',
+      },
+      interfacesFn: () => ({}),
+      createServerFn: okSocket,
+    });
+    assert.equal(defaultSockRes.useBroker, true);
+    assert.equal(defaultSockRes.brokerSocket, '/run/onlinejudge-broker/broker.sock');
   } finally {
     await fs.rm(tmpBase, { recursive: true, force: true });
   }
@@ -1456,44 +1461,26 @@ test('runRunnerStartupPreflight rejects azure-small with CGROUP_PROFILE=local an
       return srv;
     };
 
-    await assert.rejects(
-      runRunnerStartupPreflight({
-        env: {
-          NODE_ENV: 'production',
-          RUNNER_HOST: '172.30.241.1',
-          PORT: '8080',
-          RUNNER_RESOURCE_PROFILE: 'azure-small',
-          RUNNER_MAX_CONCURRENT_JOBS: '1',
-          CGROUP_PROFILE: 'local',
-          ONLINEJUDGE_BASE_DIR: currentDir,
-          JOBS_DIR: jobsDir,
-          RUNNER_STATE_DIR: stateDir,
-          NSJAIL_BIN: nsjailPath,
-        },
-        interfacesFn: () => ({}),
-        createServerFn: okSocket,
-      }),
-      /azure-small resource profile requires CGROUP_PROFILE=ec2/
-    );
+    // Production preflight uses broker mode without touching legacy cgroup/workspace paths;
+    const prodRes = await runRunnerStartupPreflight({
+      env: {
+        NODE_ENV: 'production',
+        RUNNER_HOST: '172.30.241.1',
+        PORT: '8080',
+        RUNNER_RESOURCE_PROFILE: 'azure-small',
+        RUNNER_MAX_CONCURRENT_JOBS: '1',
+      },
+      interfacesFn: () => ({}),
+      createServerFn: okSocket,
+    });
+    assert.equal(prodRes.useBroker, true);
+    assert.equal(prodRes.brokerSocket, '/run/onlinejudge-broker/broker.sock');
 
-    await assert.rejects(
-      runRunnerStartupPreflight({
-        env: {
-          NODE_ENV: 'production',
-          RUNNER_HOST: '172.30.241.1',
-          PORT: '8080',
-          RUNNER_RESOURCE_PROFILE: 'azure-small',
-          RUNNER_MAX_CONCURRENT_JOBS: '1',
-          CGROUP_PROFILE: 'ec2',
-          EC2_CGROUP_SERVICE_PATH: '/system.slice/../../etc',
-          ONLINEJUDGE_BASE_DIR: currentDir,
-          JOBS_DIR: jobsDir,
-          RUNNER_STATE_DIR: stateDir,
-          NSJAIL_BIN: nsjailPath,
-        },
-        interfacesFn: () => ({}),
-        createServerFn: okSocket,
-      }),
+    // validateProductionServiceSubtree still enforces ec2 profile and traversal rejection directly.
+    const { getCgroupProfile, validateProductionServiceSubtree } = require('../src/cgroups');
+    const ec2Profile = getCgroupProfile({ profile: 'ec2', servicePath: '/system.slice/onlinejudge-runner.service' });
+    assert.throws(
+      () => validateProductionServiceSubtree('/system.slice/../../etc', ec2Profile),
       /relative traversal segments/
     );
   } finally {

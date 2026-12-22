@@ -1,64 +1,56 @@
 [Unit]
-Description=OnlineJudge Host-Native Sandboxed Execution Runner
+Description=OnlineJudge Unprivileged HTTP Execution Runner
 Documentation=file:///opt/onlinejudge/deploy/README.md
-After=network-online.target docker.service
-Wants=network-online.target
+Wants=onlinejudge-broker.service network-online.target
+After=onlinejudge-broker.service network-online.target
 
 [Service]
 Type=simple
+Slice=onlinejudge.slice
 User=oj-runner
 Group=oj-runner
-Delegate=cpu memory pids
-CPUAccounting=yes
-CPUQuota=125%
-CPUQuotaPeriodSec=100ms
+
+Delegate=no
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Provisional 128 MiB limit pending live maximum-payload Azure verification
 MemoryAccounting=yes
-MemoryHigh=384M
-MemoryMax=448M
-MemorySwapMax=0
+MemoryMax=128M
 TasksAccounting=yes
-TasksMax=128
-OOMPolicy=continue
+TasksMax=32
 
 WorkingDirectory=/opt/onlinejudge/current/runner
 Environment=NODE_ENV=production
-Environment=CGROUP_PROFILE=ec2
 Environment=RUNNER_RESOURCE_PROFILE=azure-small
 Environment=RUNNER_MAX_CONCURRENT_JOBS=1
-Environment=EC2_CGROUP_SERVICE_PATH=/system.slice/onlinejudge-runner.service
-Environment=ONLINEJUDGE_BASE_DIR=/opt/onlinejudge/current
-Environment=NSJAIL_BIN=/opt/onlinejudge/current/bin/nsjail
-Environment=JOBS_DIR=/opt/onlinejudge/jobs
-Environment=RUNNER_STATE_DIR=/opt/onlinejudge/state
+Environment=RUNNER_BROKER_SOCKET=/run/onlinejudge-broker/broker.sock
 EnvironmentFile=/opt/onlinejudge/env/runner.prod.env
 ExecStartPre=/usr/bin/node /opt/onlinejudge/current/runner/server.js --preflight
 ExecStart=/usr/bin/node /opt/onlinejudge/current/runner/server.js
 
-# Allow Node shutdown handler to abort, kill nsjail/cgroup children, verify cleanup, and exit cleanly or non-zero
 KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=30
 Restart=no
 
-# Defense-in-depth hardening (does not eliminate CAP_SYS_ADMIN risk; requires Phase 11.1.7 privilege approval before public deployment)
 NoNewPrivileges=yes
 RestrictSUIDSGID=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+ProtectControlGroups=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
-ProtectControlGroups=no
 LockPersonality=yes
 RestrictRealtime=yes
-ReadOnlyPaths=/opt/onlinejudge/releases /opt/onlinejudge/current
-ReadWritePaths=/opt/onlinejudge/jobs /opt/onlinejudge/state
-InaccessiblePaths=-/opt/onlinejudge/env/backend.prod.env -/run/docker.sock -/var/run/docker.sock -/var/lib/docker -/root -/home
 
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL
-AmbientCapabilities=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadOnlyPaths=/opt/onlinejudge/releases /opt/onlinejudge/current /run/onlinejudge-broker
+InaccessiblePaths=-/opt/onlinejudge/jobs -/opt/onlinejudge/state -/opt/onlinejudge/env/backend.prod.env -/run/docker.sock -/var/run/docker.sock -/var/lib/docker -/root -/home
+
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 [Install]
 WantedBy=multi-user.target

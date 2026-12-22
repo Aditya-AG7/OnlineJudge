@@ -1,6 +1,7 @@
 # Private Phase 11.1 verification override (NEVER use for public production deployment).
 # Publishes ONLY the backend on the Azure VM loopback interface for SSH tunnel testing:
-#   1. Start the host-native runner first:
+#   1. Start the native execution broker and unprivileged HTTP runner first:
+#        sudo systemctl start onlinejudge-broker.service
 #        sudo systemctl start onlinejudge-runner.service
 #   2. Start only the backend container:
 #        sudo docker compose --env-file /opt/onlinejudge/env/compose.prod.env -f /opt/onlinejudge/docker-compose.prod.yml -f /opt/onlinejudge/deploy/docker-compose.verify.yml up -d --no-deps backend

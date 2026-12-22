@@ -1,0 +1,13 @@
+[Unit]
+Description=OnlineJudge Shared Execution Resource Budget
+
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+CPUQuota=125%
+CPUQuotaPeriodSec=100ms
+MemoryHigh=384M
+MemoryMax=448M
+MemorySwapMax=0
+TasksMax=128

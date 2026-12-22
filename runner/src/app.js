@@ -61,7 +61,36 @@ function parseClientRequestId(req) {
 }
 
 function createApp(options = {}) {
-  const executeJobFn = options.executeJob || executeJob;
+  const getBrokerEngine =
+    typeof options.getBrokerEngine === 'function'
+      ? options.getBrokerEngine
+      : () => options.brokerEngine || null;
+  const isProductionMode = () =>
+    options.isProduction !== undefined
+      ? Boolean(options.isProduction)
+      : process.env.NODE_ENV === 'production';
+
+  const executeJobFn = (params) => {
+    const broker = getBrokerEngine();
+    if (broker) {
+      return broker.executeJob(params);
+    }
+    if (typeof options.executeJob === 'function') {
+      return options.executeJob(params);
+    }
+    if (isProductionMode()) {
+      return Promise.resolve({
+        status: RESULT_STATUS.INTERNAL_ERROR,
+        compile: null,
+        executions: [],
+        cleanupFailed: false,
+        resourceLimitFailed: false,
+        brokerUnavailable: true,
+        error: new Error('Native execution broker is required in production mode'),
+      });
+    }
+    return executeJob(params);
+  };
   const getEffectiveResourceProfile =
     typeof options.getResourceProfile === 'function'
       ? () => resolveResourceProfile(options.getResourceProfile())
@@ -97,7 +126,12 @@ function createApp(options = {}) {
   const recentRequests = new Map();
 
   function isCleanupFailed() {
-    return cleanupFailed || Boolean(getExternalCleanupFailed());
+    const broker = getBrokerEngine();
+    return (
+      cleanupFailed ||
+      Boolean(getExternalCleanupFailed()) ||
+      Boolean(broker && typeof broker.isBrokerCleanupFailed === 'function' && broker.isBrokerCleanupFailed())
+    );
   }
 
   async function latchAndPersistCleanupFailure(reason, source = 'execution', jobId = null) {
@@ -200,11 +234,74 @@ function createApp(options = {}) {
   apiRouter.use(requireRunnerAuth(getSecret));
   apiRouter.use(express.json({ limit: API_LIMITS.MAX_HTTP_BODY_BYTES }));
 
-  apiRouter.get('/status', (req, res) => {
+  apiRouter.get('/status', async (req, res) => {
     const rawQueryId = typeof req.query?.request_id === 'string' ? req.query.request_id.trim() : null;
     const recentRequestStatus = getTrackedRequestState(rawQueryId);
     const activeJobs = limiter.activeCount;
     const cleanupPending = cleanupPendingCount > 0;
+    const broker = getBrokerEngine();
+
+    if (broker) {
+      const bStatus = await broker.getBrokerStatus();
+      const brokerConnected = Boolean(bStatus.brokerConnected);
+      const brokerReady = Boolean(bStatus.brokerReady);
+      const brokerState = bStatus.brokerState ?? null;
+      const effectiveCleanupFailed = isCleanupFailed() || Boolean(bStatus.cleanupFailed);
+      const startupVerified =
+        Boolean(getStartupCleanupVerified()) ||
+        (brokerConnected && !effectiveCleanupFailed && brokerReady);
+      const unrelatedActiveJob = Boolean(bStatus.activeJobId) && activeJobs === 0;
+      const brokerHealthy =
+        brokerConnected &&
+        !effectiveCleanupFailed &&
+        (brokerReady ||
+          (activeJobs > 0 &&
+            brokerState !== null &&
+            brokerState !== 'CLEANUP_FAILED' &&
+            brokerState !== 'SHUTTING_DOWN'));
+      const healthyAndOpen = brokerHealthy && startupVerified && !shuttingDown;
+      const acceptingJobs =
+        healthyAndOpen &&
+        !cleanupPending &&
+        activeJobs < limiter.maxLimit &&
+        brokerReady &&
+        !unrelatedActiveJob;
+
+      return res.status(200).json({
+        status: healthyAndOpen ? 'ok' : 'unavailable',
+        runner_instance_id: runnerInstanceId,
+        jobs_started: jobsStarted,
+        startup_cleanup_verified: startupVerified,
+        active_jobs: activeJobs,
+        cleanup_pending: cleanupPending,
+        cleanup_failed: effectiveCleanupFailed,
+        accepting_jobs: acceptingJobs,
+        broker_connected: brokerConnected,
+        broker_ready: brokerReady,
+        broker_state: brokerState,
+        recent_request_status: recentRequestStatus,
+        resource_profile: getEffectiveResourceProfile(),
+      });
+    }
+
+    if (isProductionMode() && typeof options.executeJob !== 'function') {
+      return res.status(200).json({
+        status: 'unavailable',
+        runner_instance_id: runnerInstanceId,
+        jobs_started: jobsStarted,
+        startup_cleanup_verified: false,
+        active_jobs: activeJobs,
+        cleanup_pending: cleanupPending,
+        cleanup_failed: isCleanupFailed(),
+        accepting_jobs: false,
+        broker_connected: false,
+        broker_ready: false,
+        broker_state: null,
+        recent_request_status: recentRequestStatus,
+        resource_profile: getEffectiveResourceProfile(),
+      });
+    }
+
     const startupVerified = Boolean(getStartupCleanupVerified());
     const effectiveCleanupFailed = isCleanupFailed();
     const healthyAndOpen = startupVerified && !effectiveCleanupFailed && !shuttingDown;
@@ -249,11 +346,14 @@ function createApp(options = {}) {
       return res.status(503).json({ error: 'Runner concurrency capacity exhausted' });
     }
 
-    jobsStarted += 1;
+    const hasBroker = Boolean(getBrokerEngine());
+    if (!hasBroker) {
+      jobsStarted += 1;
+    }
     recordRequestState(clientRequestId, 'active');
 
     let released = false;
-    const releaseSlot = (failedCleanup = false) => {
+    const releaseSlot = (failedCleanup = false, wasRejectedBeforeStart = false) => {
       if (failedCleanup) {
         cleanupFailed = true;
       }
@@ -261,7 +361,14 @@ function createApp(options = {}) {
         released = true;
         limiter.release();
       }
-      recordRequestState(clientRequestId, failedCleanup || cleanupFailed ? 'cleanup_failed' : 'completed');
+      recordRequestState(
+        clientRequestId,
+        failedCleanup || cleanupFailed
+          ? 'cleanup_failed'
+          : wasRejectedBeforeStart
+            ? 'rejected'
+            : 'completed'
+      );
     };
 
     const abortController = new AbortController();
@@ -283,10 +390,12 @@ function createApp(options = {}) {
         resourceProfile: activeProfile,
         abortSignal: abortController.signal,
         onCleanupStateChange,
+        onJobAdmitted: hasBroker ? () => { jobsStarted += 1; } : undefined,
       }, abortController);
 
       const failedCleanup = Boolean(jobResult?.cleanupFailed);
       const failedResourceInfra = Boolean(jobResult?.resourceLimitFailed);
+      const brokerUnavailable = Boolean(jobResult?.brokerUnavailable) && !failedCleanup && !failedResourceInfra;
       if (failedCleanup || failedResourceInfra) {
         await latchAndPersistCleanupFailure(
           jobResult?.error?.message || 'Sandbox cgroup or resource-limit verification failed during /run',
@@ -294,7 +403,7 @@ function createApp(options = {}) {
           internalJobId
         );
       }
-      releaseSlot(failedCleanup || failedResourceInfra);
+      releaseSlot(failedCleanup || failedResourceInfra, brokerUnavailable);
 
       if (res.writableEnded) {
         return undefined;
@@ -310,6 +419,13 @@ function createApp(options = {}) {
       if (abortController.signal.aborted) {
         res.destroy();
         return undefined;
+      }
+
+      if (brokerUnavailable) {
+        return res.status(503).json({
+          error: 'Runner native broker is unavailable',
+          status: RESULT_STATUS.INTERNAL_ERROR,
+        });
       }
 
       if (failedCleanup || failedResourceInfra || jobResult.status === RESULT_STATUS.INTERNAL_ERROR) {
@@ -361,11 +477,14 @@ function createApp(options = {}) {
       return res.status(503).json({ error: 'Runner concurrency capacity exhausted' });
     }
 
-    jobsStarted += 1;
+    const hasBrokerEval = Boolean(getBrokerEngine());
+    if (!hasBrokerEval) {
+      jobsStarted += 1;
+    }
     recordRequestState(clientRequestId, 'active');
 
     let released = false;
-    const releaseSlot = (failedCleanup = false) => {
+    const releaseSlot = (failedCleanup = false, wasRejectedBeforeStart = false) => {
       if (failedCleanup) {
         cleanupFailed = true;
       }
@@ -373,7 +492,14 @@ function createApp(options = {}) {
         released = true;
         limiter.release();
       }
-      recordRequestState(clientRequestId, failedCleanup || cleanupFailed ? 'cleanup_failed' : 'completed');
+      recordRequestState(
+        clientRequestId,
+        failedCleanup || cleanupFailed
+          ? 'cleanup_failed'
+          : wasRejectedBeforeStart
+            ? 'rejected'
+            : 'completed'
+      );
     };
 
     const abortController = new AbortController();
@@ -401,10 +527,12 @@ function createApp(options = {}) {
         resourceProfile: activeProfile,
         abortSignal: abortController.signal,
         onCleanupStateChange,
+        onJobAdmitted: hasBrokerEval ? () => { jobsStarted += 1; } : undefined,
       }, abortController);
 
       const failedCleanup = Boolean(jobResult?.cleanupFailed);
       const failedResourceInfra = Boolean(jobResult?.resourceLimitFailed);
+      const brokerUnavailable = Boolean(jobResult?.brokerUnavailable) && !failedCleanup && !failedResourceInfra;
       if (failedCleanup || failedResourceInfra) {
         await latchAndPersistCleanupFailure(
           jobResult?.error?.message || 'Sandbox cgroup or resource-limit verification failed during /evaluate',
@@ -412,7 +540,7 @@ function createApp(options = {}) {
           internalJobId
         );
       }
-      releaseSlot(failedCleanup || failedResourceInfra);
+      releaseSlot(failedCleanup || failedResourceInfra, brokerUnavailable);
 
       if (res.writableEnded) {
         return undefined;
@@ -428,6 +556,13 @@ function createApp(options = {}) {
       if (abortController.signal.aborted) {
         res.destroy();
         return undefined;
+      }
+
+      if (brokerUnavailable) {
+        return res.status(503).json({
+          error: 'Runner native broker is unavailable',
+          verdict: RESULT_STATUS.INTERNAL_ERROR,
+        });
       }
 
       if (failedCleanup || failedResourceInfra) {
@@ -530,6 +665,24 @@ function createApp(options = {}) {
         ]);
       } finally {
         if (timer) clearTimeout(timer);
+      }
+    }
+
+    const broker = getBrokerEngine();
+    if (broker && typeof broker.shutdown === 'function') {
+      try {
+        const sdRes = await broker.shutdown({ drainTimeoutMs });
+        if (sdRes && (!sdRes.ok || sdRes.cleanupFailed)) {
+          await latchAndPersistCleanupFailure(
+            sdRes.reason || 'Native broker shutdown reported unresolved cleanup failure',
+            'shutdown'
+          );
+        }
+      } catch (err) {
+        await latchAndPersistCleanupFailure(
+          err?.message || 'Failed shutting down native broker execution engine',
+          'shutdown'
+        );
       }
     }
 

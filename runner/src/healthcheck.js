@@ -40,6 +40,9 @@ function evaluateStatusPayload(payload) {
   if (payload.cleanup_failed !== false) {
     return { ok: false, reason: 'Runner cleanup failure is latched' };
   }
+  if (payload.broker_connected === false) {
+    return { ok: false, reason: 'Native execution broker is disconnected' };
+  }
   if (payload.status !== 'ok') {
     return { ok: false, reason: `Unexpected runner status: ${String(payload.status)}` };
   }

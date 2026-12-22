@@ -67,7 +67,44 @@ jobs:
         shell: bash
         run: npm --prefix backend test
 
-      - name: Run runner unit tests
+      - name: Provision fuzz compiler and non-root verification user
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang++ >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang++ --version
+          if ! id -u oj-ci-verify >/dev/null 2>&1; then
+            sudo useradd --system --no-create-home --shell /usr/sbin/nologin oj-ci-verify
+          fi
+
+      - name: Build native broker and run native verification (root, non-root, ASan, fuzz, installer fixtures)
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C runner/broker verify-deps
+          make -C runner/broker release
+          sudo make -C runner/broker test
+
+          NONROOT_BROKER_DIR="$(mktemp -d /tmp/oj-broker-nonroot-XXXXXX)"
+          trap 'sudo rm -rf -- "$NONROOT_BROKER_DIR"' EXIT
+
+          cp -a runner/broker/. "$NONROOT_BROKER_DIR/"
+
+          sudo chown -R oj-ci-verify:oj-ci-verify "$NONROOT_BROKER_DIR"
+
+          sudo -u oj-ci-verify make -C "$NONROOT_BROKER_DIR" test
+
+          sudo rm -rf -- "$NONROOT_BROKER_DIR"
+          trap - EXIT
+
+          make -C runner/broker asan
+          make -C runner/broker fuzz FUZZ_SECONDS=10
+          sudo bash runner/tests/test-installer-fixtures.sh
+
+      - name: Run runner unit and native Node.js interoperability tests
         shell: bash
         run: npm --prefix runner test
 
@@ -78,6 +115,8 @@ jobs:
           bash -n deploy/scripts/run-host-native-compat.sh
           node --check runner/tests/host-native-compat.js
           bash deploy/scripts/install-runner.sh --validate-only --image ghcr.io/example/onlinejudge-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          bash deploy/scripts/run-host-native-compat.sh --validate-only
+          bash deploy/scripts/run-host-native-compat.sh --broker-mode --validate-only
           BACKEND_ENV_FILE=./deploy/backend.prod.env.example docker compose --env-file deploy/compose.prod.env.example -f docker-compose.prod.yml config -q
           BACKEND_ENV_FILE=./deploy/backend.prod.env.example docker compose --env-file deploy/compose.prod.env.example -f docker-compose.prod.yml -f deploy/docker-compose.verify.yml config -q
 
@@ -356,18 +395,27 @@ jobs:
             test "$NODE_ENV" = "production"
             test "$PORT" = "8080"
 
-            # Verify nsjail binary, shared library linkage, and CLI support (nsjail 3.4 reports usage via --help)
-            test -x /usr/local/bin/nsjail
-            if ldd /usr/local/bin/nsjail | grep -q "not found"; then
-              echo "nsjail has missing shared library dependencies" >&2
-              ldd /usr/local/bin/nsjail
-              exit 1
-            fi
+            # Verify nsjail and oj-broker binaries, shared library linkage, no setuid/setgid, and CLI support
+            for bin_path in /usr/local/bin/nsjail /usr/local/bin/oj-broker; do
+              test -f "$bin_path"
+              test ! -L "$bin_path"
+              test -x "$bin_path"
+              test ! -u "$bin_path"
+              test ! -g "$bin_path"
+              if ldd "$bin_path" | grep -q "not found"; then
+                echo "$bin_path has missing shared library dependencies" >&2
+                ldd "$bin_path"
+                exit 1
+              fi
+            done
+            test ! -e /opt/onlinejudge/runner/broker
+            /usr/local/bin/oj-broker --help >/dev/null 2>&1
             NSJAIL_HELP="$(/usr/local/bin/nsjail --help 2>&1 || true)"
             echo "$NSJAIL_HELP" | head -n 10
             echo "$NSJAIL_HELP" | grep -q -- "--use_cgroupv2"
             echo "$NSJAIL_HELP" | grep -q -- "--seccomp_policy"
             echo "$NSJAIL_HELP" | grep -q -- "--chroot"
+            echo "$NSJAIL_HELP" | grep -q -- "--broker_sync_fds"
 
             # Verify all 5 host and sandbox toolchains exist (presence check only; does not prove sandbox execution)
             gcc --version | head -n 1
