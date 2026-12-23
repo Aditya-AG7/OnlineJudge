@@ -67,7 +67,7 @@ jobs:
         shell: bash
         run: npm --prefix backend test
 
-      - name: Provision fuzz compiler and non-root verification user
+      - name: Provision fuzz compiler and non-root verification use
         shell: bash
         run: |
           set -euo pipefail
@@ -102,7 +102,12 @@ jobs:
 
           make -C runner/broker asan
           make -C runner/broker fuzz FUZZ_SECONDS=10
-          sudo bash runner/tests/test-installer-fixtures.sh
+          REAL_NODE="$(command -v node)"
+          if [[ "$REAL_NODE" != /* || ! -x "$REAL_NODE" ]]; then
+            echo "Unable to locate the Node.js executable configured by setup-node" >&2
+            exit 1
+          fi
+          sudo env "OJ_FIXTURE_REAL_NODE=$REAL_NODE" bash runner/tests/test-installer-fixtures.sh
 
       - name: Run runner unit and native Node.js interoperability tests
         shell: bash
@@ -207,7 +212,7 @@ jobs:
             test "$NODE_ENV" = "production"
             test "$PORT" = "5000"
 
-            # Verify production dependencies and Prettier JS formatter
+            # Verify production dependencies and Prettier JS formatte
             node -e "
               for (const pkg of [
                 \"express\",
@@ -252,7 +257,7 @@ jobs:
 
             # Verify legacy compiler and execution toolchains are absent
             test ! -e /app/utils/compiler.js
-            test ! -e /app/compiler
+            test ! -e /app/compile
             test ! -e /app/services/compiler.js
             test ! -e /app/controllers/compiler.js
             for bin in gcc g++ javac java nsjail python3; do
@@ -305,7 +310,7 @@ jobs:
           path: /tmp/artifacts/backend-image.tar.gz
           retention-days: 1
           compression-level: 0
-          if-no-files-found: error
+          if-no-files-found: erro
 
   build-and-verify-runner:
     name: Build & Verify Runner Production Image
@@ -341,7 +346,7 @@ jobs:
       - name: Build runner production image (linux/amd64)
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
-          context: ./runner
+          context: ./runne
           file: ./runner/Dockerfile.prod
           platforms: linux/amd64
           load: true
@@ -349,11 +354,11 @@ jobs:
           provenance: false
           sbom: false
           tags: ${{ steps.meta.outputs.image_ref }}
-          cache-from: type=gha,scope=runner
-          cache-to: type=gha,mode=max,scope=runner
+          cache-from: type=gha,scope=runne
+          cache-to: type=gha,mode=max,scope=runne
           labels: |
             org.opencontainers.image.title=${{ steps.meta.outputs.image_name }}
-            org.opencontainers.image.description=OnlineJudge nsjail/cgroups v2 secure execution runner
+            org.opencontainers.image.description=OnlineJudge nsjail/cgroups v2 secure execution runne
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.created=${{ steps.meta.outputs.created }}
@@ -408,7 +413,7 @@ jobs:
                 exit 1
               fi
             done
-            test ! -e /opt/onlinejudge/runner/broker
+            test ! -e /opt/onlinejudge/runner/broke
             /usr/local/bin/oj-broker --help >/dev/null 2>&1
             NSJAIL_HELP="$(/usr/local/bin/nsjail --help 2>&1 || true)"
             echo "$NSJAIL_HELP" | head -n 10
@@ -497,12 +502,12 @@ jobs:
           path: /tmp/artifacts/runner-image.tar.gz
           retention-days: 1
           compression-level: 0
-          if-no-files-found: error
+          if-no-files-found: erro
 
   runner-linux-runtime:
     name: Runner Containerized Runtime Probe (Host-Native Pending Azure)
     needs:
-      - build-and-verify-runner
+      - build-and-verify-runne
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     concurrency:
@@ -1044,7 +1049,7 @@ jobs:
     needs:
       - regression-tests
       - build-and-verify-backend
-      - build-and-verify-runner
+      - build-and-verify-runne
       - runner-linux-runtime
     if: >-
       !cancelled() &&
@@ -1102,7 +1107,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Load, conflict-check, and publish release image pair
+      - name: Load, conflict-check, and publish release image pai
         id: push
         shell: bash
         env:

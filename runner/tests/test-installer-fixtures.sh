@@ -20,6 +20,16 @@ fi
   exit 1
 }
 
+REAL_NODE="${OJ_FIXTURE_REAL_NODE:-}"
+if [ -z "$REAL_NODE" ]; then
+  REAL_NODE="$(command -v node || true)"
+fi
+if [ -z "$REAL_NODE" ] || [[ "$REAL_NODE" != /* ]] || [ ! -f "$REAL_NODE" ] || [ ! -x "$REAL_NODE" ]; then
+  echo "ERROR: Invalid or missing Node.js executable (OJ_FIXTURE_REAL_NODE='${REAL_NODE:-}')" >&2
+  exit 1
+fi
+export OJ_FIXTURE_REAL_NODE="$REAL_NODE"
+
 FIX_ROOT="$(mktemp -d /run/oj-inst-fix-XXXXXX)"
 trap 'rm -rf "$FIX_ROOT"' EXIT
 
@@ -48,9 +58,9 @@ cp "${REPO_ROOT}/deploy/tmpfiles/onlinejudge-broker.conf" "${TPL_DIR}/onlinejudg
 # Legacy unit template for downgrade fixture
 cat > "${TPL_DIR}/onlinejudge-runner.legacy.service" <<'EOF'
 [Unit]
-Description=OnlineJudge Legacy Runner
+Description=OnlineJudge Legacy Runne
 [Service]
-User=oj-runner
+User=oj-runne
 Delegate=cpu memory pids
 ExecStart=/usr/bin/node /opt/onlinejudge/current/runner/server.js
 EOF
@@ -219,7 +229,11 @@ if [ "$1" = "-v" ]; then
   echo "v22.14.0"
   exit 0
 fi
-exec /usr/bin/node "$@"
+if [ -z "${OJ_FIXTURE_REAL_NODE:-}" ] || [ ! -x "$OJ_FIXTURE_REAL_NODE" ]; then
+  echo "ERROR: OJ_FIXTURE_REAL_NODE is unset or not executable: ${OJ_FIXTURE_REAL_NODE:-}" >&2
+  exit 1
+fi
+exec "$OJ_FIXTURE_REAL_NODE" "$@"
 EOF
 
 chmod +x "${STUB_BIN}"/*
