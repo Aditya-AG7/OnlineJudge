@@ -30,8 +30,68 @@ if [ -z "$REAL_NODE" ] || [[ "$REAL_NODE" != /* ]] || [ ! -f "$REAL_NODE" ] || [
 fi
 export OJ_FIXTURE_REAL_NODE="$REAL_NODE"
 
-FIX_ROOT="$(mktemp -d /run/oj-inst-fix-XXXXXX)"
-trap 'rm -rf "$FIX_ROOT"' EXIT
+probe_dir_executable() {
+  local dir="$1"
+  local probe_file
+  probe_file="$(mktemp "${dir}/.oj-exec-probe-XXXXXX" 2>/dev/null || true)"
+  [ -n "$probe_file" ] || return 1
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$probe_file"
+  chmod 0755 "$probe_file"
+  if "$probe_file" >/dev/null 2>&1; then
+    rm -f "$probe_file"
+    return 0
+  fi
+  rm -f "$probe_file"
+  return 1
+}
+
+describe_mount_options() {
+  local target="$1"
+  if command -v findmnt >/dev/null 2>&1; then
+    findmnt -T "$target" -no TARGET,FSTYPE,OPTIONS 2>/dev/null || printf 'unknown'
+  else
+    df -P "$target" 2>/dev/null | tail -n 1 || printf 'unknown'
+  fi
+}
+
+FIX_ROOT=""
+STUB_ROOT=""
+cleanup_fixtures() {
+  local rc=$?
+  if [ -n "$FIX_ROOT" ] && [ -d "$FIX_ROOT" ]; then
+    rm -rf -- "$FIX_ROOT"
+  fi
+  if [ -n "$STUB_ROOT" ] && [ -d "$STUB_ROOT" ]; then
+    rm -rf -- "$STUB_ROOT"
+  fi
+  exit "$rc"
+}
+trap cleanup_fixtures EXIT
+
+select_executable_fix_root() {
+  local candidate_parent cand
+  for candidate_parent in /run /var/cache /mnt /srv; do
+    if [ "${OJ_FIXTURE_FORCE_PRIMARY_NOEXEC:-0}" = "1" ] && [ "$candidate_parent" = "/run" ]; then
+      continue
+    fi
+    [ -d "$candidate_parent" ] && [ ! -L "$candidate_parent" ] || continue
+    cand="$(mktemp -d "${candidate_parent}/oj-inst-fix-XXXXXX" 2>/dev/null || true)"
+    [ -n "$cand" ] || continue
+    chown root:root "$cand"
+    chmod 0755 "$cand"
+    if probe_dir_executable "$cand"; then
+      FIX_ROOT="$cand"
+      return 0
+    fi
+    rm -rf -- "$cand"
+  done
+  return 1
+}
+
+select_executable_fix_root || {
+  echo "ERROR: Unable to create an executable root-owned fixture directory under /run, /var/cache, /mnt, or /srv" >&2
+  exit 1
+}
 
 STUB_BIN="${FIX_ROOT}/stub-bin"
 BASE_DIR="${FIX_ROOT}/opt/onlinejudge"
@@ -244,6 +304,47 @@ export TMPFILES_DEST="$TMPF_DEST"
 export CGROUP_ROOT="$CG_ROOT"
 export DEPLOY_LOCK_FILE="${LOCK_DIR}/deploy.lock"
 export DIAG_LOCK_FILE="${LOCK_DIR}/diag.lock"
+
+verify_node_stub_preflight() {
+  local resolved child_resolved sim_ver exec_out
+  if [ ! -f "${STUB_BIN}/node" ] || [ ! -x "${STUB_BIN}/node" ]; then
+    echo "ERROR: Node stub missing or not executable at ${STUB_BIN}/node" >&2
+    ls -ld "$STUB_BIN" "${STUB_BIN}/node" >&2 || true
+    echo "Mount options: $(describe_mount_options "$STUB_BIN")" >&2
+    exit 1
+  fi
+  hash -r
+  resolved="$(command -v node || true)"
+  if [ "$resolved" != "${STUB_BIN}/node" ]; then
+    echo "ERROR: Expected 'command -v node' to resolve to ${STUB_BIN}/node, got '${resolved}'" >&2
+    ls -ld "$STUB_BIN" "${STUB_BIN}/node" >&2 || true
+    echo "Mount options: $(describe_mount_options "$STUB_BIN")" >&2
+    exit 1
+  fi
+  sim_ver="$("${STUB_BIN}/node" -v 2>&1 || true)"
+  if [ "$sim_ver" != "v22.14.0" ]; then
+    echo "ERROR: Expected simulated Node.js version 'v22.14.0', got '${sim_ver}'" >&2
+    ls -ld "$STUB_BIN" "${STUB_BIN}/node" >&2 || true
+    echo "Mount options: $(describe_mount_options "$STUB_BIN")" >&2
+    exit 1
+  fi
+  exec_out="$(node -e 'process.stdout.write("NODE_EXEC_OK")' 2>&1 || true)"
+  if [ "$exec_out" != "NODE_EXEC_OK" ]; then
+    echo "ERROR: Non-version Node.js execution failed through stub (got '${exec_out}', real='${OJ_FIXTURE_REAL_NODE}')" >&2
+    ls -ld "$STUB_BIN" "${STUB_BIN}/node" "$OJ_FIXTURE_REAL_NODE" >&2 || true
+    echo "Mount options: $(describe_mount_options "$STUB_BIN")" >&2
+    exit 1
+  fi
+  child_resolved="$(bash -c 'hash -r; command -v node' || true)"
+  if [ "$child_resolved" != "${STUB_BIN}/node" ]; then
+    echo "ERROR: Child bash shell resolved 'command -v node' to '${child_resolved}' instead of ${STUB_BIN}/node" >&2
+    ls -ld "$STUB_BIN" "${STUB_BIN}/node" >&2 || true
+    echo "Mount options: $(describe_mount_options "$STUB_BIN")" >&2
+    exit 1
+  fi
+}
+
+verify_node_stub_preflight
 
 IMG1="ghcr.io/example/onlinejudge-runner@sha256:$(printf '1%.0s' {1..64})"
 IMG2="ghcr.io/example/onlinejudge-runner@sha256:$(printf '2%.0s' {1..64})"
