@@ -396,7 +396,7 @@ jobs:
           echo "image_id=${IMAGE_ID}" >> "$GITHUB_OUTPUT"
 
           docker run --rm --entrypoint bash "$IMAGE_REF" -c '
-            set -euo pipefail
+            set -euxo pipefail
             test "$NODE_ENV" = "production"
             test "$PORT" = "8080"
 
@@ -414,7 +414,7 @@ jobs:
               fi
             done
             test ! -e /opt/onlinejudge/runner/broker
-            /usr/local/bin/oj-broker --help >/dev/null 2>&1
+            /usr/local/bin/oj-broker --help
             NSJAIL_HELP="$(/usr/local/bin/nsjail --help 2>&1 || true)"
             echo "$NSJAIL_HELP" | head -n 10
             echo "$NSJAIL_HELP" | grep -q -- "--use_cgroupv2"
