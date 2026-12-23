@@ -31,7 +31,7 @@ const SAMPLE_JOB_ID = 'job-11111111-2222-4333-8444-555555555555';
 function makeEndpoint(label) {
   const id = `${label}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
   if (process.platform === 'win32') {
-    return { socketPath: `\\\\.\\pipe\\oj-broker-${id}`, cleanup: () => {} };
+    return { socketPath: `\\\\.\\pipe\\oj-broker-${id}`, cleanup: () => { } };
   }
   const socketPath = path.join(os.tmpdir(), `oj-${id}.sock`);
   return {
@@ -989,7 +989,10 @@ if (process.platform === 'linux') {
         await client.close();
       }
 
-      const exitCode = await new Promise((resolve) => proc.once('exit', resolve));
+      const exitCode =
+        proc.exitCode !== null || proc.signalCode !== null
+          ? proc.exitCode
+          : await new Promise((resolve) => proc.once('exit', resolve));
       assert.equal(exitCode, 0, `C++ interop server stderr: ${stderrBuf}`);
     } finally {
       if (proc.exitCode === null) {
@@ -1133,7 +1136,10 @@ if (process.platform === 'linux') {
         await execClient.close();
       }
       proc.stdin.end();
-      const exitCode = await new Promise((resolve) => proc.once('exit', resolve));
+      const exitCode =
+        proc.exitCode !== null || proc.signalCode !== null
+          ? proc.exitCode
+          : await new Promise((resolve) => proc.once('exit', resolve));
       assert.equal(exitCode, 0, `C++ BrokerServer interop stderr: ${stderrBuf}`);
     } finally {
       if (proc.exitCode === null) proc.kill('SIGKILL');
