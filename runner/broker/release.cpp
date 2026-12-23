@@ -245,6 +245,7 @@ bool normalize_abs_subpath(std::string_view rel_tail, std::string& out_rel) {
 ReleaseResult resolve_release_symlink_chain(
     const PinnedDir& rfs_lang,
     const PinnedDir& tc_lang,
+    std::string_view lang,
     TreeKind start_scope,
     const std::string& start_rel,
     std::string_view initial_target,
@@ -254,23 +255,37 @@ ReleaseResult resolve_release_symlink_chain(
     uint64_t expected_mnt,
     bool require_executable_final,
     std::string_view lang_bin_hint) {
+    auto scope_label = [](TreeKind k) -> const char* {
+        return (k == TreeKind::RootfsLang) ? "rootfs" : "toolchains";
+    };
+    auto fail_sym = [&](const std::string& code, std::string_view classification, const std::string& target, const std::string& detail = "") {
+        std::string msg = "[" + std::string(classification) + "] lang=" + std::string(lang) +
+                          " scope=" + scope_label(start_scope) +
+                          " symlink=" + start_rel +
+                          " target=" + target;
+        if (!detail.empty()) {
+            msg += " (" + detail + ")";
+        }
+        return fail_rel(code, msg);
+    };
+
     // Allow special container mount-point symlink rootfs/<lang>/tmp -> sandbox/tmp
     if (start_scope == TreeKind::RootfsLang && start_rel == "tmp") {
         if (initial_target == "sandbox/tmp") {
             return ReleaseResult{true, "", ""};
         }
-        return fail_rel("ERR_SYMLINK_DETECTED", "Disallowed tmp symlink target in rootfs: " + std::string(initial_target));
+        return fail_sym("ERR_SYMLINK_DETECTED", "DISALLOWED_TMP_TARGET", std::string(initial_target));
     }
     // Optional merged-usr compatibility symlinks at top of rootfs/<lang>
     if (start_scope == TreeKind::RootfsLang && start_rel == "sbin" && initial_target != "usr/sbin") {
-        return fail_rel("ERR_SYMLINK_DETECTED", "Disallowed sbin symlink target in rootfs");
+        return fail_sym("ERR_SYMLINK_DETECTED", "DISALLOWED_SBIN_TARGET", std::string(initial_target));
     }
     if (start_scope == TreeKind::RootfsLang &&
         start_rel == (std::string("usr/bin/") + std::string(lang_bin_hint))) {
         const std::string expected_tc = "/opt/toolchain/bin/" + std::string(lang_bin_hint);
         if (initial_target != expected_tc &&
             initial_target.rfind("/opt/toolchain/", 0) != 0) {
-            return fail_rel("ERR_SYMLINK_DETECTED", "Disallowed primary binary symlink target in rootfs/usr/bin");
+            return fail_sym("ERR_SYMLINK_DETECTED", "DISALLOWED_PRIMARY_BINARY_TARGET", std::string(initial_target));
         }
     }
 
@@ -293,24 +308,22 @@ ReleaseResult resolve_release_symlink_chain(
             if (cur_scope == TreeKind::RootfsLang && cur_target.rfind("/opt/toolchain/", 0) == 0) {
                 next_scope = TreeKind::ToolchainLang;
                 if (!normalize_abs_subpath(std::string_view(cur_target).substr(15u), next_rel)) {
-                    return fail_rel("ERR_SYMLINK_DETECTED", "Escaping /opt/toolchain symlink target in rootfs: " + cur_rel);
+                    return fail_sym("ERR_SYMLINK_DETECTED", "PATH_ESCAPE", cur_target, "escaping /opt/toolchain target");
                 }
             } else if (cur_scope == TreeKind::RootfsLang && cur_target == "/opt/toolchain") {
                 next_scope = TreeKind::ToolchainLang;
                 next_rel.clear();
             } else {
-                return fail_rel("ERR_SYMLINK_DETECTED",
-                    "Unexpected host/absolute symlink resolution inside release: " + cur_rel + " -> " + cur_target);
+                return fail_sym("ERR_SYMLINK_DETECTED", "UNEXPECTED_ABSOLUTE_LINK", cur_target);
             }
         } else {
             if (!compute_relative_normalized_path(cur_rel, cur_target, next_rel)) {
-                return fail_rel("ERR_SYMLINK_DETECTED",
-                    "Escaping or malformed relative symlink inside release: " + cur_rel + " -> " + cur_target);
+                return fail_sym("ERR_SYMLINK_DETECTED", "PATH_ESCAPE", cur_target, "relative target escapes scope");
             }
         }
 
         if (next_scope == TreeKind::RootfsLang && next_rel == "tmp") {
-            return fail_rel("ERR_SYMLINK_DETECTED", "Disallowed symlink resolution through container tmp mountpoint");
+            return fail_sym("ERR_SYMLINK_DETECTED", "DISALLOWED_TMP_TARGET", cur_target);
         }
 
         const PinnedDir& scope_dir = (next_scope == TreeKind::RootfsLang) ? rfs_lang : tc_lang;
@@ -352,10 +365,15 @@ ReleaseResult resolve_release_symlink_chain(
             const FsResult step = open_beneath_pinned(
                 cur_dir.get(), segs[i], O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, sub);
             if (!step.ok) {
-                const std::string code = (step.err_no == ELOOP || step.err_no == ENOENT)
-                    ? "ERR_SYMLINK_DETECTED"
-                    : step.error_code;
-                return fail_rel(code, "Broken or non-directory intermediate in symlink chain (" + next_rel + "): " + step.error_message);
+                if (step.err_no == ENOENT) {
+                    return fail_sym("ERR_SYMLINK_DETECTED", "DANGLING_TARGET", cur_target,
+                        "missing intermediate " + segs[i] + " in " + next_rel);
+                }
+                if (step.err_no == ELOOP) {
+                    return fail_sym("ERR_SYMLINK_DETECTED", "SYMLINK_LOOP", cur_target,
+                        "intermediate " + segs[i] + " in " + next_rel);
+                }
+                return fail_sym(step.error_code, "INTERMEDIATE_ERROR", cur_target, step.error_message);
             }
             struct stat ist{};
             if (::fstat(sub.get(), &ist) != 0 ||
@@ -377,26 +395,26 @@ ReleaseResult resolve_release_symlink_chain(
         struct stat lst{};
         if (::fstatat(cur_dir.get(), leaf.c_str(), &lst, AT_SYMLINK_NOFOLLOW) != 0) {
             if (errno == ENOENT) {
-                return fail_rel("ERR_SYMLINK_DETECTED", "Dangling symlink target inside release: " + next_rel);
+                return fail_sym("ERR_SYMLINK_DETECTED", "DANGLING_TARGET", cur_target, "resolved=" + next_rel);
             }
-            return fail_rel("ERR_RELEASE_VERIFY_FAILED", "fstatat failed resolving symlink target: " + next_rel);
+            return fail_sym("ERR_RELEASE_VERIFY_FAILED", "STAT_FAILED", cur_target, "resolved=" + next_rel);
         }
         if (lst.st_dev != expected_dev) {
-            return fail_rel("ERR_MOUNT_CROSSING", "Symlink resolution crossed device boundary: " + next_rel);
+            return fail_sym("ERR_MOUNT_CROSSING", "CROSS_DEVICE", cur_target, "resolved=" + next_rel);
         }
         if (has_expected_mnt) {
             uint64_t lmnt = 0;
             if (!query_at_mnt_id(cur_dir.get(), leaf.c_str(), lmnt) || lmnt != expected_mnt) {
-                return fail_rel("ERR_MOUNT_CROSSING", "Symlink resolution crossed bind-mount boundary: " + next_rel);
+                return fail_sym("ERR_MOUNT_CROSSING", "CROSS_MOUNT", cur_target, "resolved=" + next_rel);
             }
         }
         if (lst.st_uid != expected_uid) {
-            return fail_rel("ERR_INVALID_PERMISSIONS", "Symlink target owned by unexpected UID: " + next_rel);
+            return fail_sym("ERR_INVALID_PERMISSIONS", "OWNER_MISMATCH", cur_target, "resolved=" + next_rel);
         }
 
         if (S_ISLNK(lst.st_mode)) {
             if (!visited.insert(scope_key(next_scope, next_rel)).second) {
-                return fail_rel("ERR_SYMLINK_DETECTED", "Symlink loop detected in release: " + next_rel);
+                return fail_sym("ERR_SYMLINK_DETECTED", "SYMLINK_LOOP", cur_target, "resolved=" + next_rel);
             }
             std::array<char, PATH_MAX> nbuf{};
             const ssize_t nlen = ::readlinkat(cur_dir.get(), leaf.c_str(), nbuf.data(), nbuf.size() - 1u);
@@ -436,6 +454,7 @@ ReleaseResult resolve_release_symlink_chain(
 ReleaseResult open_toolchain_tool_pinned(
     const PinnedDir& rfs_lang,
     const PinnedDir& tc_lang,
+    std::string_view lang,
     const char* tool_name,
     uid_t expected_uid,
     dev_t expected_dev,
@@ -465,6 +484,7 @@ ReleaseResult open_toolchain_tool_pinned(
         return resolve_release_symlink_chain(
             rfs_lang,
             tc_lang,
+            lang,
             TreeKind::ToolchainLang,
             std::string("bin/") + tool_name,
             std::string_view(lbuf.data(), static_cast<size_t>(ln)),
@@ -483,6 +503,7 @@ ReleaseResult audit_tree_bounded(
     const PinnedDir& tree_root,
     const PinnedDir& rfs_lang,
     const PinnedDir& tc_lang,
+    std::string_view lang,
     TreeKind kind,
     std::string_view lang_bin,
     uid_t expected_uid,
@@ -578,6 +599,7 @@ ReleaseResult audit_tree_bounded(
             const ReleaseResult chain_res = resolve_release_symlink_chain(
                 rfs_lang,
                 tc_lang,
+                lang,
                 kind,
                 child_rel,
                 target,
@@ -606,6 +628,7 @@ ReleaseResult audit_tree_bounded(
                 sub,
                 rfs_lang,
                 tc_lang,
+                lang,
                 kind,
                 lang_bin,
                 expected_uid,
@@ -710,6 +733,7 @@ ReleaseResult verify_and_pin_release(
             runner_dir,
             runner_dir,
             runner_dir,
+            "runner",
             TreeKind::RunnerPayload,
             "",
             opts.expected_owner_uid,
@@ -835,6 +859,7 @@ ReleaseResult verify_and_pin_release(
         const ReleaseResult rfs_bin_chain = resolve_release_symlink_chain(
             rfs_lang,
             tc_lang,
+            lang,
             TreeKind::RootfsLang,
             "usr/bin/" + spec->toolchain_primary_bin,
             std::string("/opt/toolchain/bin/") + spec->toolchain_primary_bin,
@@ -874,6 +899,7 @@ ReleaseResult verify_and_pin_release(
             rfs_lang,
             rfs_lang,
             tc_lang,
+            lang,
             TreeKind::RootfsLang,
             spec->toolchain_primary_bin,
             opts.expected_owner_uid,
@@ -907,6 +933,7 @@ ReleaseResult verify_and_pin_release(
             const ReleaseResult t_res = open_toolchain_tool_pinned(
                 rfs_lang,
                 tc_lang,
+                lang,
                 tool,
                 opts.expected_owner_uid,
                 rel_dir.dev,
@@ -923,6 +950,7 @@ ReleaseResult verify_and_pin_release(
             tc_lang,
             rfs_lang,
             tc_lang,
+            lang,
             TreeKind::ToolchainLang,
             spec->toolchain_primary_bin,
             opts.expected_owner_uid,

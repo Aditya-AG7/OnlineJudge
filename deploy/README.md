@@ -759,3 +759,19 @@ sudo bash /opt/onlinejudge/deploy/scripts/run-host-native-compat.sh
 - **Broker -> Broker Rollback**: `sudo deploy/scripts/install-runner.sh --rollback` (refuses if services are active, `session.json` is `OPEN`, `active/` is non-empty, `cleanup-failure.json` exists, or residual jobs/cgroups/nsjail processes exist; note `session.json` with `state == "CLEAN"` is valid).
 - **Broker -> Legacy Downgrade (Private Verification Only)**: `sudo deploy/scripts/install-runner.sh --downgrade-legacy` (archives clean broker state before restoring `oj-runner` ownership).
 - **Manual Dirty-State Recovery**: Inspect `/opt/onlinejudge/state/cleanup-failure.json`, `/opt/onlinejudge/state/session.json`, `/opt/onlinejudge/state/active/`, `/opt/onlinejudge/jobs/`, and `/sys/fs/cgroup/onlinejudge.slice/onlinejudge-broker.service/oj-jobs/` before clearing verified dead resources; never run blind `rm -rf` on unresolved production state.
+
+---
+
+## Phase 11.1.7E.4 — Packaging Closure, Offline Release Verification & Systemd Exception
+
+- **Self-Contained Toolchain & Rootfs Packaging (`runner/scripts/build-rootfs.sh`)**:
+  - Resolves required C/C++ compiler/sanitizer shared libraries (`libasan.so.8`, `libatomic.so.1`, `libgomp.so.1`, `libhwasan.so.0`, `libitm.so.1`, `liblsan.so.0`, `libquadmath.so.0`, `libtsan.so.2`, `libubsan.so.1`, `libcc1.so.0`, `libmvec.so.1`, `libstdc++.so.6`), Python stdlib, and Java headless configuration/certificates against explicitly permitted package directories and materializes them inside each toolchain so zero dangling, escaping, or unexpected host-absolute symlinks exist (`audit_packaged_trees()`).
+- **Mandatory Pre-Transaction Native Release Verification**:
+  - `oj-broker --verify-release --release-root <dir> --release-id <id>` (or `--release-symlink <path>`) runs the exact production `StrictRootOnly` release verifier offline without initializing state, cgroups, workspaces, or IPC.
+  - `deploy/scripts/install-runner.sh` invokes `--verify-release` **before** opening `state-migration.journal` (`TX_BEGIN`) or mutating host accounts/state/pointers, and again under `oj-broker` identity before activation; `--rollback` also re-verifies target releases natively.
+- **Actual Production Artifact CI Verification**:
+  - `.github/workflows/build-production.yml` (`build-and-verify-runner`) extracts the actual built production runner image into an isolated `root:root` layout with `0750 root:oj-broker` binary permissions and runs `oj-broker --verify-release` as `oj-broker` independently of `runner-linux-runtime`.
+- **Broker-Only `RestrictSUIDSGID=no` Exception**:
+  - Confirmed on Azure (`7.0.0-1020-azure` / `systemd 255.4-1ubuntu8.19`) that `RestrictSUIDSGID=yes` causes `openat2` to fail with `ENOSYS`. `RestrictSUIDSGID=no` is set **only** on `onlinejudge-broker.service` and the diagnostic broker transient unit (`NoNewPrivileges=yes` and capability bounds remain enforced); `onlinejudge-runner.service` and legacy diagnostics retain `RestrictSUIDSGID=yes`.
+- **Verification vs. Runtime Security Approval**:
+  - Passing offline `--verify-release` and CI image-extraction checks establishes immutable release packaging and containment integrity only; it does **not** by itself constitute live runtime sandbox security approval on the target Azure host.

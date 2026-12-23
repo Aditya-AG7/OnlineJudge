@@ -23,7 +23,9 @@ STATE_FILE="${STATE_DIR}/cleanup-failure.json"
 LOCK_FILE="${DIAG_LOCK_FILE:-/run/lock/onlinejudge-host-compat.lock}"
 RUNNER_USER="oj-runner"
 BROKER_USER="oj-broker"
-CGROUP_ROOT="/sys/fs/cgroup"
+CGROUP_ROOT="${CGROUP_ROOT:-/sys/fs/cgroup}"
+DIAG_RUNTIME_SYSTEMD_DIR="${DIAG_RUNTIME_SYSTEMD_DIR:-/run/systemd/system}"
+NODE_BIN="${COMPAT_NODE_BIN:-/usr/bin/node}"
 
 for arg in "$@"; do
   case "$arg" in
@@ -46,7 +48,7 @@ UNIT_NAME="oj_compat_${DIAG_ID}"
 DIAG_SLICE="${UNIT_NAME}.slice"
 DIAG_BROKER_UNIT="${UNIT_NAME}_broker.service"
 DIAG_RUNNER_UNIT="${UNIT_NAME}_runner.service"
-DIAG_SLICE_FILE="/run/systemd/system/${DIAG_SLICE}"
+DIAG_SLICE_FILE="${DIAG_RUNTIME_SYSTEMD_DIR}/${DIAG_SLICE}"
 SERVICE_SUBTREE="/system.slice/${UNIT_NAME}.service"
 DIAG_ROOT=""
 DIAG_STATE=""
@@ -133,7 +135,9 @@ check_production_service_inactive() {
 
 check_no_conflicting_diagnostics() {
   local unit_lines
-  unit_lines="$(systemctl list-units --all --no-legend --plain 'oj-*' 2>/dev/null || true)"
+  if ! unit_lines="$(systemctl list-units --all --no-legend --plain 'oj*' 2>/dev/null)"; then
+    die "Failed querying systemd units for conflicting diagnostic units"
+  fi
   if [ -n "$unit_lines" ]; then
     while IFS= read -r line; do
       [ -z "$line" ] && continue
@@ -149,8 +153,41 @@ check_no_conflicting_diagnostics() {
     done <<< "$unit_lines"
   fi
 
-  local running_diag
-  running_diag="$(pgrep -af 'host-native-compat\.js' 2>/dev/null | awk -v self="$$" '$1 != self {print}' || true)"
+  local pgrep_out="" pgrep_rc=0
+  set +e
+  pgrep_out="$(pgrep -af 'host-native-compat\.js' 2>/dev/null)"
+  pgrep_rc=$?
+  set -e
+  if [ "$pgrep_rc" -gt 1 ]; then
+    die "Failed inspecting running diagnostic processes (pgrep exit=${pgrep_rc})"
+  fi
+
+  local running_diag=""
+  local cand_line cand_pid cand_comm ps_rc
+  if [ -n "$pgrep_out" ]; then
+    while IFS= read -r cand_line; do
+      [ -z "$cand_line" ] && continue
+      cand_pid="${cand_line%% *}"
+      if [ "$cand_pid" = "$$" ] || [ "$cand_pid" = "$PPID" ]; then
+        continue
+      fi
+      set +e
+      cand_comm="$(ps -p "$cand_pid" -o comm= 2>/dev/null | tr -d '[:space:]')"
+      ps_rc=$?
+      set -e
+      if [ "$ps_rc" -ne 0 ] || [ -z "$cand_comm" ]; then
+        if [ -d "/proc/${cand_pid}" ]; then
+          die "Unable to inspect still-existing candidate diagnostic process ${cand_pid}"
+        fi
+        continue
+      fi
+      case "$cand_comm" in
+        node|nodejs)
+          running_diag="${running_diag}${cand_line}"$'\n'
+          ;;
+      esac
+    done <<< "$pgrep_out"
+  fi
   if [ -n "$running_diag" ]; then
     die "Conflicting host-native-compat.js process already running: ${running_diag}"
   fi
@@ -217,14 +254,44 @@ verify_trusted_paths() {
   assert_root_owned_not_runner_writable "$resolved_current" dir 0
   assert_root_owned_not_runner_writable "${resolved_current}/runner" dir 0
   assert_root_owned_not_runner_writable "${resolved_current}/runner/src" dir 0
-  assert_root_owned_not_runner_writable "${resolved_current}/bin" dir 0
-  assert_root_owned_not_runner_writable "${resolved_current}/bin/nsjail" exec 0
+  if [ "$BROKER_MODE" -eq 1 ]; then
+    local broker_gid bin_dir bin_nsjail bin_broker bin_uid bin_g bin_perm f
+    broker_gid="$(id -g "$BROKER_USER")" || die "Unable to resolve ${BROKER_USER} group"
+    bin_dir="${resolved_current}/bin"
+    bin_nsjail="${bin_dir}/nsjail"
+    bin_broker="${bin_dir}/oj-broker"
+
+    for f in "$bin_dir" "$bin_nsjail" "$bin_broker"; do
+      [ -e "$f" ] || die "Missing required broker binary path: ${f}"
+      [ ! -L "$f" ] || die "Broker binary path must not be a symbolic link: ${f}"
+    done
+    [ -d "$bin_dir" ] || die "Expected directory at ${bin_dir}"
+    [ -f "$bin_nsjail" ] && [ -x "$bin_nsjail" ] || die "Expected executable regular file at ${bin_nsjail}"
+    [ -f "$bin_broker" ] && [ -x "$bin_broker" ] || die "Expected executable regular file at ${bin_broker}"
+
+    for f in "$bin_dir" "$bin_nsjail" "$bin_broker"; do
+      bin_uid="$(stat -c '%u' "$f")" || die "Unable to stat uid for ${f}"
+      bin_g="$(stat -c '%g' "$f")" || die "Unable to stat gid for ${f}"
+      bin_perm="$(stat -c '%a' "$f")" || die "Unable to stat mode for ${f}"
+      [ "$bin_uid" = "0" ] || die "Untrusted uid on ${f}: expected 0, got ${bin_uid}"
+      [ "$bin_g" = "$broker_gid" ] || die "Untrusted gid on ${f}: expected ${BROKER_USER} (${broker_gid}), got ${bin_g}"
+      [ "$bin_perm" = "750" ] || die "Untrusted mode on ${f}: expected 0750, got ${bin_perm}"
+    done
+
+    runuser -u "$BROKER_USER" -- test -x "$bin_nsjail" || die "${BROKER_USER} cannot execute ${bin_nsjail}"
+    runuser -u "$BROKER_USER" -- test -x "$bin_broker" || die "${BROKER_USER} cannot execute ${bin_broker}"
+    runuser -u "$RUNNER_USER" -- test ! -x "$bin_dir" \
+      || die "Unable to verify runner isolation from broker binary directory"
+  else
+    assert_root_owned_not_runner_writable "${resolved_current}/bin" dir 0
+    assert_root_owned_not_runner_writable "${resolved_current}/bin/nsjail" exec 0
+  fi
   assert_root_owned_not_runner_writable "${BASE_DIR}/deploy" dir 0
   assert_root_owned_not_runner_writable "${BASE_DIR}/deploy/scripts" dir 0
   assert_root_owned_not_runner_writable "${BASE_DIR}/deploy/tests" dir 0
   assert_root_owned_not_runner_writable "$self_path" file 0
   assert_root_owned_not_runner_writable "$COMPAT_SCRIPT" file 0
-  assert_root_owned_not_runner_writable "/usr/bin/node" exec 0
+  assert_root_owned_not_runner_writable "$NODE_BIN" exec 0
 }
 
 verify_post_execution_cleanup() {
@@ -413,11 +480,11 @@ verify_broker_diagnostic_cleanup() {
 [ "$(uname -s)" = "Linux" ] || die "UNSUPPORTED_ENVIRONMENT: Linux host required"
 [ "${EUID:-$(id -u)}" -eq 0 ] || die "Must run as root to launch transient systemd verification unit"
 id -u "$RUNNER_USER" >/dev/null 2>&1 || die "Missing ${RUNNER_USER} service user"
-for cmd in systemctl systemd-run flock stat readlink find pgrep id; do
+for cmd in systemctl systemd-run flock stat readlink find pgrep ps id runuser tr awk; do
   command -v "$cmd" >/dev/null 2>&1 || die "Missing required system utility: ${cmd}"
 done
 
-mkdir -p /run/lock
+mkdir -p "$(dirname "$LOCK_FILE")"
 exec 9>"$LOCK_FILE"
 flock -n 9 || die "Another OnlineJudge diagnostic lock is active (${LOCK_FILE}); refusing concurrent run"
 LOCK_ACQUIRED=1
@@ -431,7 +498,7 @@ if [ "$BROKER_MODE" -eq 1 ]; then
   id -u "$BROKER_USER" >/dev/null 2>&1 || die "Missing ${BROKER_USER} service user"
   [ -x "${BASE_DIR}/current/bin/oj-broker" ] || die "Missing packaged native broker at ${BASE_DIR}/current/bin/oj-broker"
 
-  DIAG_ROOT="/run/oj-compat-$$"
+  DIAG_ROOT="${DIAG_RUNTIME_ROOT:-/run/oj-compat-$$}"
   DIAG_STATE="${DIAG_ROOT}/state"
   DIAG_JOBS="${DIAG_ROOT}/jobs"
   DIAG_SOCK_DIR="${DIAG_ROOT}/sock"
@@ -466,6 +533,7 @@ EOF
     --profile azure-small
 
   printf '[run-host-native-compat] Launching isolated diagnostic broker unit %s in %s...\n' "$DIAG_BROKER_UNIT" "$DIAG_SLICE"
+  set +e
   systemd-run --collect \
     -u "$DIAG_BROKER_UNIT" \
     -p Type=notify \
@@ -481,7 +549,7 @@ EOF
     -p CapabilityBoundingSet="CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL" \
     -p AmbientCapabilities="CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL" \
     -p NoNewPrivileges=yes \
-    -p RestrictSUIDSGID=yes \
+    -p RestrictSUIDSGID=no \
     -p ProtectSystem=strict \
     -p ProtectHome=yes \
     -p PrivateTmp=yes \
@@ -502,39 +570,47 @@ EOF
     --diagnostic-cgroup-slice "$DIAG_SLICE" \
     --diagnostic-broker-service "$DIAG_BROKER_UNIT" \
     --diagnostic-runner-service "$DIAG_RUNNER_UNIT"
-
-  set +e
-  systemd-run --wait --pipe --collect \
-    -u "$DIAG_RUNNER_UNIT" \
-    -p Slice="$DIAG_SLICE" \
-    -p User="$RUNNER_USER" \
-    -p Group="$RUNNER_USER" \
-    -p Delegate=no \
-    -p CapabilityBoundingSet="" \
-    -p AmbientCapabilities="" \
-    -p MemoryMax=128M \
-    -p TasksMax=32 \
-    -p RuntimeMaxSec=240s \
-    -p NoNewPrivileges=yes \
-    -p RestrictSUIDSGID=yes \
-    -p ProtectSystem=strict \
-    -p ProtectHome=yes \
-    -p PrivateTmp=yes \
-    -p ProtectControlGroups=yes \
-    -p RestrictAddressFamilies="AF_UNIX AF_INET AF_INET6" \
-    -p WorkingDirectory="${BASE_DIR}/current/runner" \
-    -p Environment="NODE_ENV=production" \
-    -p Environment="RUNNER_RESOURCE_PROFILE=azure-small" \
-    -p Environment="RUNNER_SRC_DIR=${BASE_DIR}/current/runner/src" \
-    -p Environment="COMPAT_BROKER_SOCKET=${DIAG_SOCK_DIR}/broker.sock" \
-    -p ReadOnlyPaths="${BASE_DIR}/releases ${BASE_DIR}/current ${BASE_DIR}/deploy ${DIAG_SOCK_DIR}" \
-    -p InaccessiblePaths="-${BASE_DIR}/jobs -${BASE_DIR}/state -${BASE_DIR}/env/backend.prod.env -/run/docker.sock -/var/run/docker.sock -/var/lib/docker -/root -/home" \
-    /usr/bin/node "$COMPAT_SCRIPT" --broker-mode
-  RUN_RC=$?
+  BROKER_START_RC=$?
   set -e
 
+  if [ "$BROKER_START_RC" -ne 0 ]; then
+    warn "Diagnostic broker unit ${DIAG_BROKER_UNIT} failed to start (rc=${BROKER_START_RC}); running failure cleanup"
+    RUN_RC="$BROKER_START_RC"
+  else
+    set +e
+    systemd-run --wait --pipe --collect \
+      -u "$DIAG_RUNNER_UNIT" \
+      -p Slice="$DIAG_SLICE" \
+      -p User="$RUNNER_USER" \
+      -p Group="$RUNNER_USER" \
+      -p Delegate=no \
+      -p CapabilityBoundingSet="" \
+      -p AmbientCapabilities="" \
+      -p MemoryMax=128M \
+      -p TasksMax=32 \
+      -p RuntimeMaxSec=240s \
+      -p NoNewPrivileges=yes \
+      -p RestrictSUIDSGID=yes \
+      -p ProtectSystem=strict \
+      -p ProtectHome=yes \
+      -p PrivateTmp=yes \
+      -p ProtectControlGroups=yes \
+      -p RestrictAddressFamilies="AF_UNIX AF_INET AF_INET6" \
+      -p WorkingDirectory="${BASE_DIR}/current/runner" \
+      -p Environment="NODE_ENV=production" \
+      -p Environment="RUNNER_RESOURCE_PROFILE=azure-small" \
+      -p Environment="RUNNER_SRC_DIR=${BASE_DIR}/current/runner/src" \
+      -p Environment="COMPAT_BROKER_SOCKET=${DIAG_SOCK_DIR}/broker.sock" \
+      -p ReadOnlyPaths="${BASE_DIR}/releases ${BASE_DIR}/current ${BASE_DIR}/deploy ${DIAG_SOCK_DIR}" \
+      -p InaccessiblePaths="-${BASE_DIR}/jobs -${BASE_DIR}/state -${BASE_DIR}/env/backend.prod.env -/run/docker.sock -/var/run/docker.sock -/var/lib/docker -/root -/home" \
+      "$NODE_BIN" "$COMPAT_SCRIPT" --broker-mode
+    RUN_RC=$?
+    set -e
+  fi
+
   STOP_RC=0
-  local broker_load slice_load
+  broker_load=""
+  slice_load=""
   if ! broker_load="$(systemctl show -p LoadState --value "$DIAG_BROKER_UNIT" 2>/dev/null)"; then
     warn "Failed querying LoadState for ${DIAG_BROKER_UNIT}"
     STOP_RC=1

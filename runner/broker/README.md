@@ -109,6 +109,8 @@ make verify-deps
 ## Phase 11.1.7D.2 — Packaging, Offline State Init & Systemd Integration
 
 - **Offline state initialization**: `oj-broker --init-state --state-root <dir> [--broker-user <name>] [--profile azure-small]` invokes `initialize_state_root()` without starting the IPC server or mutating existing initialized/dirty state.
+- **Offline release verification**: `oj-broker --verify-release --release-root <dir> --release-id <id>` (or `--release-symlink <path>`) runs the exact production `StrictRootOnly` release verifier (`release.cpp`) without modifying state, cgroups, workspaces, or IPC, and rejects combinations with `--init-state`, `--verify-clean-state`, `--use-current-euid`, `--allow-test-tmp`, or `--diagnostic-*`.
+- **Broker `RestrictSUIDSGID=no` exception**: On Azure (`7.0.0-1020-azure` / `systemd 255.4-1ubuntu8.19`), `RestrictSUIDSGID=yes` blocks `openat2` with `ENOSYS`; `RestrictSUIDSGID=no` is applied only to the broker service while `NoNewPrivileges=yes` remains enforced and `onlinejudge-runner.service` retains `RestrictSUIDSGID=yes`.
 - **Packaged artifacts (`runner/Dockerfile`)**:
   - Builds pinned `google/nsjail` `3.4` (`079d70dda4aa1edd9512cfd25ff1e47e316dc355`) with `runner/broker/patches/nsjail-3.4-broker-sync.patch` (`--broker_sync_fds`).
   - Builds hardened `oj-broker` via `make verify-deps && make release` (excludes test binaries, ASan binaries, and fuzz corpora from final image).

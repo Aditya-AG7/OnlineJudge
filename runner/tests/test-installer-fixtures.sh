@@ -147,6 +147,14 @@ for lang in c cpp python java javascript; do
   chmod 0755 "${tc}/bin/${b}"
   ln -sfn "/opt/toolchain/bin/${b}" "${rfs}/usr/bin/${b}"
 done
+for extra_c in as ld; do
+  printf '#!/bin/sh\nexit 0\n' > "${IMG_PAYLOAD}/opt/onlinejudge/toolchains/c/bin/${extra_c}"
+  chmod 0755 "${IMG_PAYLOAD}/opt/onlinejudge/toolchains/c/bin/${extra_c}"
+done
+for extra_cpp in gcc as ld; do
+  printf '#!/bin/sh\nexit 0\n' > "${IMG_PAYLOAD}/opt/onlinejudge/toolchains/cpp/bin/${extra_cpp}"
+  chmod 0755 "${IMG_PAYLOAD}/opt/onlinejudge/toolchains/cpp/bin/${extra_cpp}"
+done
 printf '#!/bin/sh\nexit 0\n' > "${IMG_PAYLOAD}/opt/onlinejudge/toolchains/java/bin/java"
 chmod 0755 "${IMG_PAYLOAD}/opt/onlinejudge/toolchains/java/bin/java"
 mkdir -p "${IMG_PAYLOAD}/opt/onlinejudge/rootfs/java/etc/java-17-openjdk"
@@ -168,7 +176,14 @@ chmod 0755 "${IMG_PAYLOAD}/usr/local/bin/nsjail"
 
 cat > "${IMG_PAYLOAD}/usr/local/bin/oj-broker" <<EOF
 #!/bin/sh
-exec "${REAL_BROKER_BIN}" "\$@" --use-current-euid --allow-test-tmp
+case " \$* " in
+  *" --init-state "*|*" --verify-clean-state "*)
+    exec "${REAL_BROKER_BIN}" "\$@" --use-current-euid --allow-test-tmp
+    ;;
+  *)
+    exec "${REAL_BROKER_BIN}" "\$@"
+    ;;
+esac
 EOF
 chmod 0755 "${IMG_PAYLOAD}/usr/local/bin/oj-broker"
 
@@ -557,3 +572,46 @@ bash "${FIX_ROOT}/install-runner.sh" --base-dir "$BASE_DIR" --downgrade-legacy -
 [ ! -e "${SYS_DIR}/onlinejudge-broker.service" ]
 grep -q 'Delegate=cpu memory pids' "${SYS_DIR}/onlinejudge-runner.service"
 echo "PASS fixture_9_genuine_legacy_downgrade_and_guards"
+
+# 10. Malformed staged release must be rejected by native --verify-release before TX_BEGIN,
+#     leaving pointers, state, journal, and units completely unchanged, and allowing subsequent valid install
+run_inst --image "$IMG1" --source-revision deadbeef1234
+
+CUR_BEFORE="$(readlink -f "${BASE_DIR}/current")"
+PREV_BEFORE="$(readlink -f "${BASE_DIR}/previous")"
+JOURNAL_BEFORE="$(cat "${BASE_DIR}/state-migration.journal")"
+INIT_BEFORE="$(cat "${BASE_DIR}/state/initialized.json")"
+SESS_BEFORE="$(cat "${BASE_DIR}/state/session.json")"
+UNIT_HASHES_BEFORE="$(sha256sum "${SYS_DIR}/onlinejudge-runner.service" "${SYS_DIR}/onlinejudge-broker.service" "${SYS_DIR}/onlinejudge.slice" "${TMPF_DEST}")"
+
+ln -sfn "nonexistent_target.so.1" "${IMG_PAYLOAD}/opt/onlinejudge/rootfs/c/usr/lib/x86_64-linux-gnu/libmvec.so.1"
+set +e
+FIX10_OUT="$(run_inst --image "$IMG2" --source-revision deadbeef1234 2>&1)"
+FIX10_RC=$?
+set -e
+rm -f "${IMG_PAYLOAD}/opt/onlinejudge/rootfs/c/usr/lib/x86_64-linux-gnu/libmvec.so.1"
+
+[ "$FIX10_RC" -ne 0 ] || { echo "FAIL: installer accepted malformed staged release" >&2; exit 1; }
+printf '%s\n' "$FIX10_OUT" | grep -qE 'ERR_SYMLINK_DETECTED|DANGLING_TARGET' || {
+  echo "FAIL: fixture 10 did not reach native symlink rejection:" >&2
+  printf '%s\n' "$FIX10_OUT" >&2
+  exit 1
+}
+printf '%s\n' "$FIX10_OUT" | grep -q 'Native offline release verification failed' || {
+  echo "FAIL: fixture 10 did not fail at native offline release verification:" >&2
+  printf '%s\n' "$FIX10_OUT" >&2
+  exit 1
+}
+[ "$(readlink -f "${BASE_DIR}/current")" = "$CUR_BEFORE" ]
+[ "$(readlink -f "${BASE_DIR}/previous")" = "$PREV_BEFORE" ]
+[ "$(cat "${BASE_DIR}/state-migration.journal")" = "$JOURNAL_BEFORE" ]
+[ "$(cat "${BASE_DIR}/state/initialized.json")" = "$INIT_BEFORE" ]
+[ "$(cat "${BASE_DIR}/state/session.json")" = "$SESS_BEFORE" ]
+[ "$(sha256sum "${SYS_DIR}/onlinejudge-runner.service" "${SYS_DIR}/onlinejudge-broker.service" "${SYS_DIR}/onlinejudge.slice" "${TMPF_DEST}")" = "$UNIT_HASHES_BEFORE" ]
+
+# Subsequent valid installation must succeed cleanly
+sleep 1
+run_inst --image "$IMG2" --source-revision deadbeef1234
+[ "$(readlink -f "${BASE_DIR}/current")" != "$CUR_BEFORE" ]
+[ "$(readlink -f "${BASE_DIR}/previous")" = "$CUR_BEFORE" ]
+echo "PASS fixture_10_malformed_staged_release_rejected_by_native_verify"

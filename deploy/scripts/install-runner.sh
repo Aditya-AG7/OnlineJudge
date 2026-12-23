@@ -1028,6 +1028,22 @@ perform_rollback() {
   [ -f "${prev_target}/bin/oj-broker" ] || die "Previous release ${prev_target} is a legacy non-broker release; use --downgrade-legacy explicitly"
   verify_release_tree "$prev_target" 1
   verify_target_release_provenance "$prev_target" 1
+
+  local prev_rel_id
+  prev_rel_id="$(basename "$prev_target")"
+  "${prev_target}/bin/oj-broker" \
+    --verify-release \
+    --release-root "${BASE_DIR}/releases" \
+    --release-id "$prev_rel_id" \
+    || die "Native offline release verification failed for rollback target ${prev_target}"
+  if id -u "$BROKER_USER" >/dev/null 2>&1; then
+    runuser -u "$BROKER_USER" -- "${prev_target}/bin/oj-broker" \
+      --verify-release \
+      --release-root "${BASE_DIR}/releases" \
+      --release-id "$prev_rel_id" \
+      || die "Broker-identity native release verification failed for rollback target ${prev_target}"
+  fi
+
   verify_clean_host_state_for_migration "${prev_target}/bin/oj-broker"
 
   local meta="${prev_target}/RELEASE_METADATA"
@@ -1309,7 +1325,32 @@ EOF
   chmod -R u=rX,g=rX,o=rX "${STAGE_DIR}/runner" "${STAGE_DIR}/rootfs" "${STAGE_DIR}/toolchains"
   chown root:root "${STAGE_DIR}/RELEASE_METADATA" "${STAGE_DIR}/manifest.json"
   chmod 0444 "${STAGE_DIR}/RELEASE_METADATA" "${STAGE_DIR}/manifest.json"
+  if getent group "$BROKER_GROUP" >/dev/null 2>&1; then
+    chown root:"${BROKER_GROUP}" "${STAGE_DIR}/bin" "${STAGE_DIR}/bin/nsjail" "${STAGE_DIR}/bin/oj-broker"
+  else
+    chown root:root "${STAGE_DIR}/bin" "${STAGE_DIR}/bin/nsjail" "${STAGE_DIR}/bin/oj-broker"
+  fi
+  chmod 0750 "${STAGE_DIR}/bin" "${STAGE_DIR}/bin/nsjail" "${STAGE_DIR}/bin/oj-broker"
   verify_target_release_provenance "$STAGE_DIR" 1
+
+  # Pre-transaction native offline release verification (never leaves incomplete journal on bad artifact)
+  local stage_rel_id
+  stage_rel_id="$(basename "$STAGE_DIR")"
+  "${STAGE_DIR}/bin/oj-broker" \
+    --verify-release \
+    --release-root "$releases_dir" \
+    --release-id "$stage_rel_id" \
+    || die "Native offline release verification failed for staged release ${STAGE_DIR}"
+
+  local broker_existed_before=0
+  if id -u "$BROKER_USER" >/dev/null 2>&1; then
+    broker_existed_before=1
+    runuser -u "$BROKER_USER" -- "${STAGE_DIR}/bin/oj-broker" \
+      --verify-release \
+      --release-root "$releases_dir" \
+      --release-id "$stage_rel_id" \
+      || die "Broker-identity native release verification failed for staged release ${STAGE_DIR}"
+  fi
 
   # Begin transactional migration after all read-only & artifact checks pass
   create_migration_backup
@@ -1317,6 +1358,13 @@ EOF
   ensure_service_accounts
   chown root:"${BROKER_GROUP}" "${STAGE_DIR}/bin" "${STAGE_DIR}/bin/nsjail" "${STAGE_DIR}/bin/oj-broker"
   chmod 0750 "${STAGE_DIR}/bin" "${STAGE_DIR}/bin/nsjail" "${STAGE_DIR}/bin/oj-broker"
+  if [ "$broker_existed_before" -eq 0 ]; then
+    runuser -u "$BROKER_USER" -- "${STAGE_DIR}/bin/oj-broker" \
+      --verify-release \
+      --release-root "$releases_dir" \
+      --release-id "$stage_rel_id" \
+      || die "Broker-identity native release verification failed for staged release ${STAGE_DIR}"
+  fi
   record_journal_step "preconditions_and_artifacts_verified"
 
   install -d -o root -g root -m 0700 "$env_dir"

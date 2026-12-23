@@ -39,7 +39,8 @@ void print_usage() {
               << "                  --diagnostic-broker-service <oj-compat-...service>\n"
               << "                  --diagnostic-runner-service <oj-compat-...service>]\n"
               << "                 [--init-state [--use-current-euid] [--allow-test-tmp]]\n"
-              << "                 [--verify-clean-state [--use-current-euid] [--allow-test-tmp]]\n";
+              << "                 [--verify-clean-state [--use-current-euid] [--allow-test-tmp]]\n"
+              << "                 [--verify-release]\n";
 }
 
 }  // namespace
@@ -60,6 +61,7 @@ int main(int argc, char** argv) {
     std::string diag_runner_svc;
     bool init_state_only = false;
     bool verify_clean_state_only = false;
+    bool verify_release_only = false;
     bool use_current_euid = false;
     bool allow_test_tmp = false;
 
@@ -103,6 +105,8 @@ int main(int argc, char** argv) {
             init_state_only = true;
         } else if (arg == "--verify-clean-state") {
             verify_clean_state_only = true;
+        } else if (arg == "--verify-release") {
+            verify_release_only = true;
         } else if (arg == "--use-current-euid") {
             use_current_euid = true;
         } else if (arg == "--allow-test-tmp") {
@@ -116,8 +120,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (init_state_only && verify_clean_state_only) {
-        std::cerr << "Cannot combine --init-state and --verify-clean-state" << std::endl;
+    const int mode_count = (init_state_only ? 1 : 0) +
+                           (verify_clean_state_only ? 1 : 0) +
+                           (verify_release_only ? 1 : 0);
+    if (mode_count > 1) {
+        std::cerr << "Cannot combine --init-state, --verify-clean-state, and --verify-release" << std::endl;
         return 2;
     }
 
@@ -128,11 +135,35 @@ int main(int argc, char** argv) {
                   << "--diagnostic-runner-service must be provided together" << std::endl;
         return 2;
     }
+    if (verify_release_only && (use_current_euid || allow_test_tmp || any_diag)) {
+        std::cerr << "--verify-release cannot be combined with --use-current-euid, --allow-test-tmp, or --diagnostic-*" << std::endl;
+        return 2;
+    }
 
     const auto prof_opt = oj::broker::parse_resource_profile(profile);
     if (!prof_opt.has_value() || !oj::broker::is_production_supported_profile(*prof_opt)) {
         std::cerr << "Unsupported production resource profile: " << profile << std::endl;
         return 1;
+    }
+
+    if (verify_release_only) {
+        oj::broker::ReleaseVerifyOptions rel_opts;
+        rel_opts.ancestor_policy = oj::broker::AncestorWritablePolicy::StrictRootOnly;
+        rel_opts.expected_owner_uid = 0;
+        rel_opts.require_broker_binary = true;
+
+        oj::broker::PinnedRelease pinned_release;
+        const oj::broker::ReleaseResult rel_res = release_id.empty()
+            ? oj::broker::resolve_symlink_and_pin_release_once(release_symlink, release_root, rel_opts, pinned_release)
+            : oj::broker::verify_and_pin_release(release_root, release_id, rel_opts, pinned_release);
+        if (!rel_res.ok) {
+            std::cerr << "Release verification failed [" << rel_res.error_code << "]: "
+                      << rel_res.error_message << std::endl;
+            return 1;
+        }
+        std::cout << "Verified immutable release: " << pinned_release.release_id
+                  << " (" << pinned_release.canonical_path << ")" << std::endl;
+        return 0;
     }
 
     if (init_state_only || verify_clean_state_only) {

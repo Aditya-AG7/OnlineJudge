@@ -341,6 +341,121 @@ bool test_release_rejections_integrity_and_symlinks() {
     return true;
 }
 
+bool test_phase_e4_packaging_and_symlink_diagnostics() {
+    TempDirGuard base("oj-rel-e4");
+    const std::string releases = base.path + "/releases";
+    EXPECT_EQ(::mkdir(releases.c_str(), 0755), 0);
+
+    // 1. Missing GCC versioned library target (dangling compiler support symlink)
+    {
+        const std::string rdir = releases + "/rel-gcc-dangling";
+        EXPECT_TRUE(create_synthetic_release(rdir));
+        const std::string gcc_dir = rdir + "/toolchains/c/lib/gcc/x86_64-linux-gnu/13";
+        EXPECT_EQ(::mkdir((rdir + "/toolchains/c/lib/gcc").c_str(), 0755), 0);
+        EXPECT_EQ(::mkdir((rdir + "/toolchains/c/lib/gcc/x86_64-linux-gnu").c_str(), 0755), 0);
+        EXPECT_EQ(::mkdir(gcc_dir.c_str(), 0755), 0);
+        EXPECT_EQ(::symlink("../../../x86_64-linux-gnu/libasan.so.8", (gcc_dir + "/libasan.so").c_str()), 0);
+
+        PinnedRelease out;
+        const ReleaseResult r = verify_and_pin_release(releases, "rel-gcc-dangling", test_release_opts(), out);
+        EXPECT_TRUE(!r.ok);
+        EXPECT_EQ(r.error_code, "ERR_SYMLINK_DETECTED");
+        EXPECT_TRUE(r.error_message.find("DANGLING_TARGET") != std::string::npos);
+        EXPECT_TRUE(r.error_message.find("lang=c") != std::string::npos);
+        EXPECT_TRUE(r.error_message.find("scope=toolchains") != std::string::npos);
+    }
+
+    // 2. Self-contained compiler library link & self-contained C++ libstdc++.so.6 pass
+    {
+        const std::string rdir = releases + "/rel-self-contained";
+        EXPECT_TRUE(create_synthetic_release(rdir));
+        const std::string gcc_dir = rdir + "/toolchains/c/lib/gcc/x86_64-linux-gnu/13";
+        const std::string x86_dir = rdir + "/toolchains/c/lib/x86_64-linux-gnu";
+        EXPECT_EQ(::mkdir((rdir + "/toolchains/c/lib/gcc").c_str(), 0755), 0);
+        EXPECT_EQ(::mkdir((rdir + "/toolchains/c/lib/gcc/x86_64-linux-gnu").c_str(), 0755), 0);
+        EXPECT_EQ(::mkdir(gcc_dir.c_str(), 0755), 0);
+        EXPECT_EQ(::mkdir(x86_dir.c_str(), 0755), 0);
+        EXPECT_TRUE(write_file_mode(x86_dir + "/libasan.so.8.0.0", "ELF", 0644));
+        EXPECT_EQ(::symlink("libasan.so.8.0.0", (x86_dir + "/libasan.so.8").c_str()), 0);
+        EXPECT_EQ(::symlink("../../../x86_64-linux-gnu/libasan.so.8", (gcc_dir + "/libasan.so").c_str()), 0);
+
+        const std::string cpp_x86 = rdir + "/toolchains/cpp/lib/x86_64-linux-gnu";
+        EXPECT_EQ(::mkdir(cpp_x86.c_str(), 0755), 0);
+        EXPECT_TRUE(write_file_mode(cpp_x86 + "/libstdc++.so.6.0.33", "ELF", 0644));
+        EXPECT_EQ(::symlink("libstdc++.so.6.0.33", (cpp_x86 + "/libstdc++.so.6").c_str()), 0);
+
+        PinnedRelease out;
+        EXPECT_TRUE(verify_and_pin_release(releases, "rel-self-contained", test_release_opts(), out).ok);
+    }
+
+    // 3. C++ libstdc++.so.6 absolute link is rejected with UNEXPECTED_ABSOLUTE_LINK
+    {
+        const std::string rdir = releases + "/rel-cpp-abs";
+        EXPECT_TRUE(create_synthetic_release(rdir));
+        const std::string cpp_x86 = rdir + "/toolchains/cpp/lib/x86_64-linux-gnu";
+        EXPECT_EQ(::mkdir(cpp_x86.c_str(), 0755), 0);
+        EXPECT_EQ(::symlink("/usr/lib/x86_64-linux-gnu/libstdc++.so.6", (cpp_x86 + "/libstdc++.so.6").c_str()), 0);
+
+        PinnedRelease out;
+        const ReleaseResult r = verify_and_pin_release(releases, "rel-cpp-abs", test_release_opts(), out);
+        EXPECT_TRUE(!r.ok);
+        EXPECT_EQ(r.error_code, "ERR_SYMLINK_DETECTED");
+        EXPECT_TRUE(r.error_message.find("UNEXPECTED_ABSOLUTE_LINK") != std::string::npos);
+        EXPECT_TRUE(r.error_message.find("lang=cpp") != std::string::npos);
+        EXPECT_TRUE(r.error_message.find("scope=toolchains") != std::string::npos);
+    }
+
+    // 4. Python distribution-specific absolute link rejected
+    {
+        const std::string rdir = releases + "/rel-py-abs";
+        EXPECT_TRUE(create_synthetic_release(rdir));
+        EXPECT_EQ(::mkdir((rdir + "/toolchains/python/lib/python3.12").c_str(), 0755), 0);
+        EXPECT_EQ(::symlink("/etc/python3.12/sitecustomize.py", (rdir + "/toolchains/python/lib/python3.12/sitecustomize.py").c_str()), 0);
+
+        PinnedRelease out;
+        const ReleaseResult r = verify_and_pin_release(releases, "rel-py-abs", test_release_opts(), out);
+        EXPECT_TRUE(!r.ok);
+        EXPECT_EQ(r.error_code, "ERR_SYMLINK_DETECTED");
+        EXPECT_TRUE(r.error_message.find("UNEXPECTED_ABSOLUTE_LINK") != std::string::npos);
+        EXPECT_TRUE(r.error_message.find("lang=python") != std::string::npos);
+    }
+
+    // 5. Java config/cert absolute link rejected; materialized regular file passes
+    {
+        const std::string rdir = releases + "/rel-java-abs";
+        EXPECT_TRUE(create_synthetic_release(rdir));
+        EXPECT_EQ(::mkdir((rdir + "/toolchains/java/lib/security").c_str(), 0755), 0);
+        EXPECT_EQ(::symlink("/etc/ssl/certs/java/cacerts", (rdir + "/toolchains/java/lib/security/cacerts").c_str()), 0);
+
+        PinnedRelease out;
+        const ReleaseResult r = verify_and_pin_release(releases, "rel-java-abs", test_release_opts(), out);
+        EXPECT_TRUE(!r.ok);
+        EXPECT_EQ(r.error_code, "ERR_SYMLINK_DETECTED");
+        EXPECT_TRUE(r.error_message.find("UNEXPECTED_ABSOLUTE_LINK") != std::string::npos);
+        EXPECT_TRUE(r.error_message.find("lang=java") != std::string::npos);
+
+        EXPECT_EQ(::unlink((rdir + "/toolchains/java/lib/security/cacerts").c_str()), 0);
+        EXPECT_TRUE(write_file_mode(rdir + "/toolchains/java/lib/security/cacerts", "CERTS", 0644));
+        EXPECT_TRUE(verify_and_pin_release(releases, "rel-java-abs", test_release_opts(), out).ok);
+    }
+
+    // 6. Relative path escape rejected with PATH_ESCAPE
+    {
+        const std::string rdir = releases + "/rel-escape";
+        EXPECT_TRUE(create_synthetic_release(rdir));
+        EXPECT_EQ(::symlink("../../../../etc/passwd", (rdir + "/toolchains/c/lib/escape").c_str()), 0);
+
+        PinnedRelease out;
+        const ReleaseResult r = verify_and_pin_release(releases, "rel-escape", test_release_opts(), out);
+        EXPECT_TRUE(!r.ok);
+        EXPECT_EQ(r.error_code, "ERR_SYMLINK_DETECTED");
+        EXPECT_TRUE(r.error_message.find("PATH_ESCAPE") != std::string::npos);
+        EXPECT_TRUE(r.error_message.find("lang=c") != std::string::npos);
+    }
+
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -356,6 +471,7 @@ int main() {
 
     run_one("test_valid_release_pinning_and_one_time_symlink_resolution", test_valid_release_pinning_and_one_time_symlink_resolution);
     run_one("test_release_rejections_integrity_and_symlinks", test_release_rejections_integrity_and_symlinks);
+    run_one("test_phase_e4_packaging_and_symlink_diagnostics", test_phase_e4_packaging_and_symlink_diagnostics);
 
     std::cout << "SUMMARY: " << (g_tests_run - g_tests_failed) << "/" << g_tests_run << " passed\n";
     return g_tests_failed == 0 ? 0 : 1;

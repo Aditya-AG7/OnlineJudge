@@ -282,6 +282,7 @@ test('Host-native systemd unit, installer, and Compose files preserve required i
   assert.match(unitText, /MemoryMax=128M/);
   assert.match(unitText, /TasksMax=32/);
   assert.match(unitText, /NoNewPrivileges=yes/);
+  assert.match(unitText, /RestrictSUIDSGID=yes/);
   assert.match(unitText, /ProtectControlGroups=yes/);
   assert.match(unitText, /InaccessiblePaths=.*\/opt\/onlinejudge\/jobs.*\/opt\/onlinejudge\/state.*backend\.prod\.env.*docker\.sock/);
   assert.match(unitText, /Restart=no/);
@@ -295,6 +296,8 @@ test('Host-native systemd unit, installer, and Compose files preserve required i
   assert.match(brokerUnitText, /Slice=onlinejudge\.slice/);
   assert.match(brokerUnitText, /Delegate=cpu memory pids/);
   assert.match(brokerUnitText, /OOMPolicy=continue/);
+  assert.match(brokerUnitText, /NoNewPrivileges=yes/);
+  assert.match(brokerUnitText, /RestrictSUIDSGID=no/);
   assert.match(brokerUnitText, /ProtectControlGroups=no/);
   assert.match(brokerUnitText, /ReadWritePaths=\/opt\/onlinejudge\/jobs \/opt\/onlinejudge\/state \/run\/onlinejudge-broker/);
   assert.match(brokerUnitText, /InaccessiblePaths=.*\/opt\/onlinejudge\/env.*docker\.sock/);

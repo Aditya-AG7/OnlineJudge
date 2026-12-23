@@ -21,7 +21,9 @@ CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHO
 AmbientCapabilities=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_KILL
 
 NoNewPrivileges=yes
-RestrictSUIDSGID=yes
+# Required on Azure kernel 7.0.0-1020-azure / systemd 255.4-1ubuntu8.19 where
+# RestrictSUIDSGID=yes blocks openat2 with ENOSYS; capabilities remain bounded.
+RestrictSUIDSGID=no
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

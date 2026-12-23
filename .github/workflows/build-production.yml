@@ -108,6 +108,8 @@ jobs:
             exit 1
           fi
           sudo env "OJ_FIXTURE_REAL_NODE=$REAL_NODE" bash runner/tests/test-installer-fixtures.sh
+          sudo env "OJ_FIXTURE_REAL_NODE=$REAL_NODE" bash runner/tests/test-diagnostic-launcher.sh
+          bash runner/tests/test-build-rootfs-helpers.sh
 
       - name: Run runner unit and native Node.js interoperability tests
         shell: bash
@@ -116,8 +118,12 @@ jobs:
       - name: Validate deployment scripts and Compose configuration
         shell: bash
         run: |
+          bash -n runner/scripts/build-rootfs.sh
           bash -n deploy/scripts/install-runner.sh
           bash -n deploy/scripts/run-host-native-compat.sh
+          bash -n runner/tests/test-installer-fixtures.sh
+          bash -n runner/tests/test-diagnostic-launcher.sh
+          bash -n runner/tests/test-build-rootfs-helpers.sh
           node --check runner/tests/host-native-compat.js
           bash deploy/scripts/install-runner.sh --validate-only --image ghcr.io/example/onlinejudge-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000
           bash deploy/scripts/run-host-native-compat.sh --validate-only
@@ -484,6 +490,50 @@ jobs:
               exit 1
             fi
           '
+
+      - name: Verify immutable release layout with native oj-broker --verify-release
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+          if ! id -u oj-broker >/dev/null 2>&1; then
+            sudo useradd --system --no-create-home --shell /usr/sbin/nologin oj-broker
+          fi
+
+          VERIFY_ROOT="$(sudo mktemp -d /var/cache/oj-ci-release-XXXXXX)"
+          CID=""
+          cleanup_ci_release() {
+            local rc=$?
+            if [ -n "$CID" ]; then
+              docker rm -f "$CID" >/dev/null 2>&1 || true
+            fi
+            sudo rm -rf -- "$VERIFY_ROOT"
+            exit "$rc"
+          }
+          trap cleanup_ci_release EXIT
+
+          REL_DIR="${VERIFY_ROOT}/releases/ci-verify-release"
+          sudo install -d -o root -g root -m 0755 "$VERIFY_ROOT" "${VERIFY_ROOT}/releases" "$REL_DIR" "${REL_DIR}/bin"
+
+          CID="$(docker create --platform=linux/amd64 "$IMAGE_REF")"
+          sudo docker cp "${CID}:/opt/onlinejudge/runner" "${REL_DIR}/runner"
+          sudo docker cp "${CID}:/opt/onlinejudge/rootfs" "${REL_DIR}/rootfs"
+          sudo docker cp "${CID}:/opt/onlinejudge/toolchains" "${REL_DIR}/toolchains"
+          sudo docker cp "${CID}:/usr/local/bin/nsjail" "${REL_DIR}/bin/nsjail"
+          sudo docker cp "${CID}:/usr/local/bin/oj-broker" "${REL_DIR}/bin/oj-broker"
+          docker rm -f "$CID" >/dev/null 2>&1 || true
+          CID=""
+
+          sudo chown -hR root:root "${REL_DIR}/runner" "${REL_DIR}/rootfs" "${REL_DIR}/toolchains"
+          sudo chmod -R u=rX,g=rX,o=rX "${REL_DIR}/runner" "${REL_DIR}/rootfs" "${REL_DIR}/toolchains"
+          sudo chown root:oj-broker "${REL_DIR}/bin" "${REL_DIR}/bin/nsjail" "${REL_DIR}/bin/oj-broker"
+          sudo chmod 0750 "${REL_DIR}/bin" "${REL_DIR}/bin/nsjail" "${REL_DIR}/bin/oj-broker"
+
+          sudo -u oj-broker "${REL_DIR}/bin/oj-broker" \
+            --verify-release \
+            --release-root "${VERIFY_ROOT}/releases" \
+            --release-id ci-verify-release
 
       - name: Export verified runner image artifact
         shell: bash
