@@ -106,3 +106,57 @@ set -e
 [ "$RC7" -ne 0 ] || { echo "FAIL: unresolved ldd dependency was accepted" >&2; exit 1; }
 printf '%s\n' "$OUT7" | grep -q 'Unresolved dynamic dependency'
 echo "PASS helper_7_missing_dynamic_dependency_rejected"
+
+# 8. Java dependency inspection receives JVM-specific LD_LIBRARY_PATH, resolves JVM deps,
+#    still rejects genuinely missing deps, and does not leak LD_LIBRARY_PATH to non-Java calls
+JVM_MOCK="${TRUSTED_PKG}/usr/lib/jvm/java-17-openjdk-amd64"
+mkdir -p "${JVM_MOCK}/lib/server" "${JVM_MOCK}/bin"
+printf 'ELF_JVM' > "${JVM_MOCK}/lib/server/libjvm.so"
+printf 'ELF_JAVA' > "${JVM_MOCK}/lib/libjava.so"
+printf 'ELF_ATTACH' > "${JVM_MOCK}/lib/libattach.so"
+
+cat > "${STUB_LDD_DIR}/ldd" <<EOF
+#!/usr/bin/env bash
+echo "LD_LIBRARY_PATH=\${LD_LIBRARY_PATH:-}" >> "${TMP_ROOT}/ldd-env.log"
+if [ "\$1" = "${JVM_MOCK}/lib/libattach.so" ]; then
+  if [ "\${LD_LIBRARY_PATH:-}" = "${JVM_MOCK}/lib/server:${JVM_MOCK}/lib" ]; then
+    echo "	libjava.so => ${JVM_MOCK}/lib/libjava.so (0x00007f0000001000)"
+    echo "	libjvm.so => ${JVM_MOCK}/lib/server/libjvm.so (0x00007f0000002000)"
+    exit 0
+  else
+    echo "	libjvm.so => not found"
+    exit 0
+  fi
+fi
+if [ "\$1" = "${JVM_MOCK}/lib/libbroken.so" ]; then
+  echo "	libjvm.so => ${JVM_MOCK}/lib/server/libjvm.so (0x00007f0000002000)"
+  echo "	libghost.so.1 => not found"
+  exit 0
+fi
+echo "	libc.so.6 => ${TRUSTED_PKG}/lib/x86_64-linux-gnu/libmvec.so.1.real (0x00007f0000003000)"
+exit 0
+EOF
+chmod +x "${STUB_LDD_DIR}/ldd"
+
+DEST8="${TMP_ROOT}/dest8"
+mkdir -p "$DEST8"
+: > "${TMP_ROOT}/ldd-env.log"
+JVM_LD_PATH="${JVM_MOCK}/lib/server:${JVM_MOCK}/lib"
+PATH="${STUB_LDD_DIR}:${PATH}" LD_LIBRARY_PATH="$JVM_LD_PATH" copy_ldd_deps "${JVM_MOCK}/lib/libattach.so" "$DEST8"
+[ -f "${DEST8}${JVM_MOCK}/lib/server/libjvm.so" ]
+[ -f "${DEST8}${JVM_MOCK}/lib/libjava.so" ]
+grep -qx "LD_LIBRARY_PATH=${JVM_LD_PATH}" "${TMP_ROOT}/ldd-env.log"
+
+# Genuinely unresolved dependency remains rejected even with JVM LD_LIBRARY_PATH
+set +e
+OUT8_BAD="$(PATH="${STUB_LDD_DIR}:${PATH}" LD_LIBRARY_PATH="$JVM_LD_PATH" copy_ldd_deps "${JVM_MOCK}/lib/libbroken.so" "$DEST8" 2>&1)"
+RC8_BAD=$?
+set -e
+[ "$RC8_BAD" -ne 0 ] || { echo "FAIL: unresolved non-JVM dep with JVM LD_LIBRARY_PATH was accepted" >&2; exit 1; }
+printf '%s\n' "$OUT8_BAD" | grep -q 'Unresolved dynamic dependency'
+
+# Non-Java call afterwards must NOT inherit JVM_LD_PATH
+: > "${TMP_ROOT}/ldd-env.log"
+PATH="${STUB_LDD_DIR}:${PATH}" copy_ldd_deps "/bin/sh" "$DEST8"
+grep -qx "LD_LIBRARY_PATH=" "${TMP_ROOT}/ldd-env.log"
+echo "PASS helper_8_java_ld_library_path_scoped_and_non_leaky"

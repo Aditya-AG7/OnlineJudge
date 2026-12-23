@@ -444,12 +444,20 @@ build_java() {
   cp -a /etc/java-17-openjdk "$rootfs/etc/java-17-openjdk"
   materialize_toolchain_symlinks "$rootfs/etc/java-17-openjdk"
 
-  copy_ldd_deps "$jvm_src/bin/java" "$rootfs"
-  copy_ldd_deps "$jvm_src/bin/javac" "$rootfs"
-  copy_ldd_deps "$jvm_src/lib/server/libjvm.so" "$rootfs"
+  local jvm_libjvm_real
+  jvm_libjvm_real="$(readlink -f "${jvm_src}/lib/server/libjvm.so" 2>/dev/null || true)"
+  [ -n "$jvm_libjvm_real" ] && [ -f "$jvm_libjvm_real" ] \
+    || die_pkg "Missing or non-regular JVM shared library: ${jvm_src}/lib/server/libjvm.so"
+  is_trusted_source_path "$jvm_libjvm_real" \
+    || die_pkg "Disallowed canonical JVM library path: ${jvm_libjvm_real}"
+
+  local jvm_ld_path="${jvm_src}/lib/server:${jvm_src}/lib"
+  LD_LIBRARY_PATH="$jvm_ld_path" copy_ldd_deps "$jvm_src/bin/java" "$rootfs"
+  LD_LIBRARY_PATH="$jvm_ld_path" copy_ldd_deps "$jvm_src/bin/javac" "$rootfs"
+  LD_LIBRARY_PATH="$jvm_ld_path" copy_ldd_deps "$jvm_src/lib/server/libjvm.so" "$rootfs"
   local so
   for so in "$jvm_src/lib/"*.so; do
-    [ -e "$so" ] && copy_ldd_deps "$so" "$rootfs"
+    [ -e "$so" ] && LD_LIBRARY_PATH="$jvm_ld_path" copy_ldd_deps "$so" "$rootfs"
   done
 
   ln -s /opt/toolchain/bin/java "$rootfs/usr/bin/java"
