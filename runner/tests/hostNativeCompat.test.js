@@ -7,6 +7,7 @@ const { RESULT_STATUS } = require('../src/executionEngine');
 const {
   HOST_NATIVE_COMPAT_CASES,
   runHostNativeCompatSuite,
+  runBrokerCompatSuite,
 } = require('./host-native-compat');
 
 test('HOST_NATIVE_COMPAT_CASES defines all 9 required trusted compatibility programs across 5 languages', () => {
@@ -139,4 +140,126 @@ test('runHostNativeCompatSuite runs all 9 cases sequentially, checks cgroups/wor
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('runBrokerCompatSuite preserves primary execution error when subsequent shutdown also fails', async () => {
+  let err = null;
+  try {
+    await runBrokerCompatSuite({
+      socketPath: '/tmp/mock-broker.sock',
+      cases: [HOST_NATIVE_COMPAT_CASES[0]],
+      createEngineFn: () => ({
+        async executeJob() {
+          return {
+            status: RESULT_STATUS.INTERNAL_ERROR,
+            cleanupFailed: true,
+            resourceLimitFailed: false,
+            error: { message: 'Broker sync pipe reached EOF before pre-exec handshake (supervisor exit_code=1)' },
+          };
+        },
+        async shutdown() {
+          return {
+            ok: false,
+            cleanupFailed: true,
+            reason: 'Broker cleanup failure or uncertain state latched',
+          };
+        },
+      }),
+    });
+  } catch (caught) {
+    err = caught;
+  }
+  assert.ok(err instanceof Error);
+  assert.match(err.message, /Broker cleanup\/infra failure on "C compile and stdin addition": Broker sync pipe reached EOF before pre-exec handshake/);
+  assert.ok(err.shutdownError instanceof Error);
+  assert.match(err.shutdownError.message, /Broker engine shutdown failed:/);
+});
+
+test('runBrokerCompatSuite still throws shutdown error when execution succeeds but shutdown fails', async () => {
+  let callCount = 0;
+  let statusCalls = 0;
+  await assert.rejects(
+    runBrokerCompatSuite({
+      socketPath: '/tmp/mock-broker.sock',
+      cases: [
+        {
+          id: 'js-ok',
+          name: 'JS ok',
+          language: 'javascript',
+          requiresCompile: false,
+          sourceCode: 'console.log(42);',
+          stdin: '',
+          expectedStdout: '42',
+        },
+      ],
+      createEngineFn: () => ({
+        async executeJob({ abortSignal }) {
+          callCount += 1;
+          if (callCount === 1) {
+            return {
+              status: RESULT_STATUS.SUCCESS,
+              cleanupFailed: false,
+              resourceLimitFailed: false,
+              executions: [
+                {
+                  status: RESULT_STATUS.SUCCESS,
+                  stdout: '42\n',
+                  durationMs: 5,
+                  memoryPeakBytes: 1024,
+                },
+              ],
+            };
+          }
+          if (callCount === 2) {
+            return await new Promise((resolve) => {
+              abortSignal.addEventListener('abort', () => {
+                resolve({
+                  status: RESULT_STATUS.INTERNAL_ERROR,
+                  cleanupFailed: false,
+                  executions: [],
+                });
+              }, { once: true });
+            });
+          }
+          return {
+            status: RESULT_STATUS.SUCCESS,
+            cleanupFailed: false,
+            executions: [
+              {
+                status: RESULT_STATUS.SUCCESS,
+                stdout: 'POST_CANCEL_OK\n',
+                durationMs: 5,
+                memoryPeakBytes: 1024,
+              },
+            ],
+          };
+        },
+        async getBrokerStatus() {
+          statusCalls += 1;
+          if (statusCalls === 1) {
+            return {
+              brokerConnected: true,
+              cleanupFailed: false,
+              activeJobId: 'job-00000000-0000-4000-8000-000000000001',
+              brokerState: 'EXECUTING',
+            };
+          }
+          return {
+            brokerConnected: true,
+            cleanupFailed: false,
+            activeJobId: null,
+            brokerState: 'IDLE',
+          };
+        },
+        async shutdown() {
+          return {
+            ok: false,
+            cleanupFailed: true,
+            reason: 'Shutdown failure',
+          };
+        },
+      }),
+    }),
+    /Broker engine shutdown failed:/
+  );
 });

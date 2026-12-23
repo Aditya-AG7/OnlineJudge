@@ -778,7 +778,11 @@ ProcessResult run_supervised_process(const ProcessConfig& config) {
         if (sync_ready_eof && config.inherit_sync_fds &&
             sync_state != SyncState::Completed && sync_state != SyncState::Failed) {
             if (!res.cancelled && !res.timed_out && !res.output_limit_exceeded) {
-                fail_sync("ERR_SYNC_UNEXPECTED_EOF", "Broker sync pipe reached EOF before completing handshake");
+                if (sync_state == SyncState::AwaitingPreExec) {
+                    fail_sync("ERR_SYNC_UNEXPECTED_EOF", "Broker sync pipe reached EOF before pre-exec handshake");
+                } else {
+                    fail_sync("ERR_SYNC_UNEXPECTED_EOF", "Broker sync pipe reached EOF before post-exit handshake");
+                }
             } else if (sync_state == SyncState::AwaitingPostExit) {
                 fail_sync("ERR_SYNC_UNEXPECTED_EOF", "Supervisor closed sync pipe before post-exit telemetry handshake");
             }
@@ -970,6 +974,13 @@ ProcessResult run_supervised_process(const ProcessConfig& config) {
     }
     if (sync_state != SyncState::Failed) {
         drain_sync_pipe();
+    }
+    if (res.sync_handshake_failed && res.error_code == "ERR_SYNC_UNEXPECTED_EOF" && !res.exec_failed) {
+        if (res.exit_code.has_value()) {
+            res.error_message += " (supervisor exit_code=" + std::to_string(*res.exit_code) + ")";
+        } else if (res.signal_name.has_value()) {
+            res.error_message += " (supervisor signal=" + *res.signal_name + ")";
+        }
     }
     if (config.inherit_sync_fds && sync_state != SyncState::Completed) {
         if (!(res.cancelled && sync_state == SyncState::Failed && !res.sync_handshake_failed) &&

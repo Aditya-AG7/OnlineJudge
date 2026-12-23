@@ -24,6 +24,7 @@ struct SandboxOptions {
     std::string profile_name = "azure-small";
     bool require_race_free_sync = true;
     uint32_t max_output_bytes = 2097152u;
+    bool diagnostic_nsjail_logging = false;
 };
 
 struct NsjailArgsResult {
@@ -66,7 +67,8 @@ NsjailArgsResult build_nsjail_args(
     const NativeLanguageSpec& spec,
     const PhaseResourceLimits& limits,
     RunPhaseKind phase,
-    bool include_broker_sync_fds = true);
+    bool include_broker_sync_fds = true,
+    bool diagnostic_nsjail_logging = false);
 
 class SandboxRunner {
 public:

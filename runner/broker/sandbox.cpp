@@ -1,5 +1,9 @@
 #include "sandbox.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cstring>
 
@@ -35,6 +39,56 @@ std::string join_clean_path(const std::string& base, const std::string& rel) {
     return base + "/" + rel;
 }
 
+std::string read_bounded_nsjail_diag_log(const JobWorkspaceRecord& workspace) {
+    if (!workspace.meta_dir.valid()) {
+        return "";
+    }
+    const int fd = ::openat(
+        workspace.meta_dir.fd.get(),
+        "nsjail-phase.log",
+        O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return "";
+    }
+    UniqueFd ufd(fd);
+    struct stat st {};
+    if (::fstat(ufd.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return "";
+    }
+    constexpr size_t kMaxDiagLogRead = 1024u;
+    std::string raw;
+    raw.resize(kMaxDiagLogRead);
+    size_t total = 0;
+    while (total < kMaxDiagLogRead) {
+        const ssize_t n = ::read(ufd.get(), &raw[total], kMaxDiagLogRead - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        total += static_cast<size_t>(n);
+    }
+    raw.resize(total);
+    std::string clean;
+    clean.reserve(raw.size());
+    bool prev_space = false;
+    for (unsigned char ch : raw) {
+        if (ch == '\n' || ch == '\r' || ch == '\t' || ch < 0x20 || ch >= 0x7f) {
+            if (!prev_space && !clean.empty()) {
+                clean.push_back(' ');
+                prev_space = true;
+            }
+        } else {
+            clean.push_back(static_cast<char>(ch));
+            prev_space = (ch == ' ');
+        }
+    }
+    while (!clean.empty() && clean.back() == ' ') {
+        clean.pop_back();
+    }
+    return clean;
+}
+
 }  // namespace
 
 NsjailArgsResult build_nsjail_args(
@@ -45,7 +99,8 @@ NsjailArgsResult build_nsjail_args(
     const NativeLanguageSpec& spec,
     const PhaseResourceLimits& limits,
     RunPhaseKind phase,
-    bool include_broker_sync_fds) {
+    bool include_broker_sync_fds,
+    bool diagnostic_nsjail_logging) {
     NsjailArgsResult out;
 
     if (!release.valid() || release.canonical_path.empty()) {
@@ -103,12 +158,19 @@ NsjailArgsResult build_nsjail_args(
     const std::string build_dir_path = join_clean_path(job_dir_path, "build");
 
     std::vector<std::string> argv;
-    argv.reserve(60);
+    argv.reserve(62);
     argv.push_back("nsjail");
-    argv.push_back("--really_quiet");
+    if (diagnostic_nsjail_logging) {
+        argv.push_back("--quiet");
+        argv.push_back("--log");
+        argv.push_back(join_clean_path(job_dir_path, "meta/nsjail-phase.log"));
+    } else {
+        argv.push_back("--really_quiet");
+    }
     argv.push_back("--mode");
     argv.push_back("o");
     argv.push_back("--disable_proc");
+    argv.push_back("--iface_no_lo");
     argv.push_back("--user");
     argv.push_back("65534:65534:1");
     argv.push_back("--group");
@@ -404,7 +466,8 @@ SandboxPhaseOutcome SandboxRunner::run_phase(
         spec,
         limits,
         phase,
-        options_.require_race_free_sync);
+        options_.require_race_free_sync,
+        options_.diagnostic_nsjail_logging);
     if (!args_res.ok) {
         (void)cgroups_.cleanup_phase_cgroup(phase_handle, ProcessSupervisionResult{true, "args_build_aborted"});
         return fail_infra(args_res.error_code, args_res.error_message);
@@ -470,6 +533,10 @@ SandboxPhaseOutcome SandboxRunner::run_phase(
     last_supervised_job_id_ = job_id;
     last_phase_supervision_ = ProcessSupervisionResult{false, "phase_in_progress"};
 
+    if (options_.diagnostic_nsjail_logging && workspace.meta_dir.valid()) {
+        (void)::unlinkat(workspace.meta_dir.fd.get(), "nsjail-phase.log", 0);
+    }
+
     const ProcessResult proc_res = launcher_(proc_cfg);
 
     last_phase_supervision_ = ProcessSupervisionResult{
@@ -492,9 +559,18 @@ SandboxPhaseOutcome SandboxRunner::run_phase(
         (void)cgroups_.cleanup_phase_cgroup(
             phase_handle,
             last_phase_supervision_);
+        std::string err_msg = proc_res.error_message.empty()
+            ? "Sandbox process failed to start, terminate, or reap cleanly"
+            : proc_res.error_message;
+        if (options_.diagnostic_nsjail_logging) {
+            const std::string diag_log = read_bounded_nsjail_diag_log(workspace);
+            if (!diag_log.empty()) {
+                err_msg += " | nsjail_log: " + diag_log;
+            }
+        }
         return fail_infra(
             proc_res.error_code.empty() ? "ERR_SANDBOX_SUPERVISION_FAILED" : proc_res.error_code,
-            proc_res.error_message.empty() ? "Sandbox process failed to start, terminate, or reap cleanly" : proc_res.error_message);
+            err_msg);
     }
 
     // Cancellation or deadline expiry BEFORE execution authorization ('G'):
@@ -529,9 +605,22 @@ SandboxPhaseOutcome SandboxRunner::run_phase(
     if (options_.require_race_free_sync &&
         (!pre_exec_verified || !proc_res.execution_authorized || !post_exit_captured || proc_res.sync_handshake_failed)) {
         (void)cgroups_.cleanup_phase_cgroup(phase_handle, last_phase_supervision_);
+        std::string err_msg = proc_res.error_message.empty()
+            ? "Race-free nsjail containment or telemetry sync failed"
+            : proc_res.error_message;
+        if (options_.diagnostic_nsjail_logging) {
+            const std::string diag_log = read_bounded_nsjail_diag_log(workspace);
+            if (!diag_log.empty()) {
+                err_msg += " | nsjail_log: " + diag_log;
+            }
+        }
         return fail_infra(
             proc_res.error_code.empty() ? "ERR_SANDBOX_SYNC_FAILED" : proc_res.error_code,
-            proc_res.error_message.empty() ? "Race-free nsjail containment or telemetry sync failed" : proc_res.error_message);
+            err_msg);
+    }
+
+    if (options_.diagnostic_nsjail_logging && workspace.meta_dir.valid()) {
+        (void)::unlinkat(workspace.meta_dir.fd.get(), "nsjail-phase.log", 0);
     }
 
     // Mark completion if not already done by post-exit sync (e.g., forced termination or non-sync fixture).

@@ -318,6 +318,7 @@ int main(int argc, char** argv) {
     oj::broker::SandboxOptions sbx_opts;
     sbx_opts.profile_name = profile;
     sbx_opts.require_race_free_sync = true;
+    sbx_opts.diagnostic_nsjail_logging = all_diag;
 
     oj::broker::SandboxRunner sandbox(pinned_release, ws_cfg, coordinator, cgroups, sbx_opts);
 

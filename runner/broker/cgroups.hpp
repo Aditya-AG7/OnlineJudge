@@ -49,6 +49,7 @@ struct DelegatedCgroupConfig {
     AncestorWritablePolicy ancestor_policy = AncestorWritablePolicy::StrictRootOnly;
     uint32_t kill_poll_timeout_ms = 2000u;
     uint32_t kill_poll_interval_ms = 1u;
+    uint32_t post_exit_empty_timeout_ms = 250u;
 
     uid_t effective_broker_uid() const noexcept;
 };

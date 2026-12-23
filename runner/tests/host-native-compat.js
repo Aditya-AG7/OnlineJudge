@@ -304,12 +304,14 @@ async function runHostNativeCompatSuite({
 async function runBrokerCompatSuite({
   socketPath = process.env.COMPAT_BROKER_SOCKET || process.env.RUNNER_BROKER_SOCKET,
   cases = HOST_NATIVE_COMPAT_CASES,
+  createEngineFn = createBrokerExecutionEngine,
 } = {}) {
   if (!socketPath) {
     throw new Error('COMPAT_BROKER_SOCKET is required for broker compatibility mode');
   }
-  const engine = createBrokerExecutionEngine({ socketPath });
+  const engine = createEngineFn({ socketPath });
   const results = [];
+  let primaryError = null;
   try {
     for (let i = 0; i < cases.length; i += 1) {
       const spec = cases[i];
@@ -419,10 +421,31 @@ async function runBrokerCompatSuite({
       passed: results.length + 2,
       results,
     };
+  } catch (err) {
+    primaryError = err;
+    throw err;
   } finally {
-    const shutRes = await engine.shutdown({ drainTimeoutMs: 5000 });
-    if (!shutRes || shutRes.ok !== true || shutRes.cleanupFailed) {
-      throw new Error(`Broker engine shutdown failed: ${JSON.stringify(shutRes)}`);
+    let shutRes = null;
+    let shutdownError = null;
+    try {
+      shutRes = await engine.shutdown({ drainTimeoutMs: 5000 });
+      if (!shutRes || shutRes.ok !== true || shutRes.cleanupFailed) {
+        shutdownError = new Error(`Broker engine shutdown failed: ${JSON.stringify(shutRes)}`);
+      }
+    } catch (err) {
+      shutdownError = err;
+    }
+    if (shutdownError) {
+      if (primaryError) {
+        if (typeof console !== 'undefined' && console.error) {
+          console.error('[host-native-compat] Secondary shutdown failure after execution error:', shutdownError.message);
+        }
+        if (primaryError instanceof Error && !primaryError.shutdownError) {
+          primaryError.shutdownError = shutdownError;
+        }
+      } else {
+        throw shutdownError;
+      }
     }
   }
 }

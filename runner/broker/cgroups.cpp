@@ -1976,17 +1976,42 @@ CgroupResult CgroupManager::mark_phase_execution_completed(const PhaseCgroupHand
     if (!active_phase_->has_attached_leaf()) {
         return fail_cg("CGROUP_TELEMETRY_FAILED", "Cannot mark execution complete without attached NSJAIL leaf");
     }
-    // Confirm recursive emptiness before marking execution complete
-    std::string err, ev_raw;
-    int eno = 0;
-    bool phase_pop = true;
-    if (!ops_.read_file(active_phase_->phase_path + "/cgroup.events", ev_raw, eno, err) ||
-        !parse_cgroup_events_populated(ev_raw, phase_pop, err)) {
-        return fail_cg("CGROUP_TELEMETRY_FAILED", "Failed checking phase recursive emptiness: " + err);
+    // Confirm recursive emptiness before marking execution complete, using a bounded
+    // monotonic wait to tolerate transient kernel thread-teardown latency after leader wait4().
+    auto wait_cgroup_empty_bounded = [&](const std::string& cg_dir,
+                                         const char* inspect_fail_msg,
+                                         const char* populated_fail_msg) -> CgroupResult {
+        const uint64_t start_ms = monotonic_now_ms();
+        const uint32_t timeout_ms = std::min(config_.post_exit_empty_timeout_ms, config_.kill_poll_timeout_ms);
+        const uint32_t interval_ms = std::max<uint32_t>(1u, config_.kill_poll_interval_ms);
+        for (size_t attempt = 0; attempt < kCgroupKillPollMaxAttempts; ++attempt) {
+            std::string ev_raw, err;
+            int eno = 0;
+            bool populated = true;
+            if (!ops_.read_file(cg_dir + "/cgroup.events", ev_raw, eno, err) ||
+                !parse_cgroup_events_populated(ev_raw, populated, err)) {
+                return fail_cg("CGROUP_TELEMETRY_FAILED", std::string(inspect_fail_msg) + ": " + err);
+            }
+            if (!populated) {
+                return CgroupResult{true, "", ""};
+            }
+            if (monotonic_now_ms() - start_ms >= timeout_ms) {
+                break;
+            }
+            monotonic_sleep_ms(interval_ms);
+        }
+        return fail_cg("CGROUP_STILL_POPULATED", populated_fail_msg);
+    };
+
+    const CgroupResult phase_empty = wait_cgroup_empty_bounded(
+        active_phase_->phase_path,
+        "Failed checking phase recursive emptiness",
+        "Phase cgroup is still populated; cannot mark execution complete");
+    if (!phase_empty.ok) {
+        return phase_empty;
     }
-    if (phase_pop) {
-        return fail_cg("CGROUP_STILL_POPULATED", "Phase cgroup is still populated; cannot mark execution complete");
-    }
+
+    std::string err;
     bool lex = false, lisd = false;
     uint64_t ldev = 0, lino = 0;
     if (!ops_.stat_dir(*active_phase_->leaf_path, lex, lisd, ldev, lino, err)) {
@@ -1996,13 +2021,12 @@ CgroupResult CgroupManager::mark_phase_execution_completed(const PhaseCgroupHand
         if (!lisd || ldev != active_phase_->leaf_dev || lino != active_phase_->leaf_ino) {
             return fail_cg("CGROUP_IDENTITY_CHANGED", "NSJAIL leaf identity changed before completion");
         }
-        bool leaf_pop = true;
-        if (!ops_.read_file(*active_phase_->leaf_path + "/cgroup.events", ev_raw, eno, err) ||
-            !parse_cgroup_events_populated(ev_raw, leaf_pop, err)) {
-            return fail_cg("CGROUP_TELEMETRY_FAILED", "Failed checking NSJAIL leaf emptiness: " + err);
-        }
-        if (leaf_pop) {
-            return fail_cg("CGROUP_STILL_POPULATED", "NSJAIL leaf cgroup is still populated; cannot mark execution complete");
+        const CgroupResult leaf_empty = wait_cgroup_empty_bounded(
+            *active_phase_->leaf_path,
+            "Failed checking NSJAIL leaf emptiness",
+            "NSJAIL leaf cgroup is still populated; cannot mark execution complete");
+        if (!leaf_empty.ok) {
+            return leaf_empty;
         }
     }
     active_phase_->execution_completed = true;

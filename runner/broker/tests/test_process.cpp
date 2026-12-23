@@ -583,6 +583,85 @@ static bool test_cgroup_kill_failure_propagation() {
     return true;
 }
 
+static bool test_sync_eof_stages_and_fd_collision() {
+    // 1. EOF before pre-exec handshake (supervisor exits early with status 7)
+    {
+        ProcessConfig cfg;
+        cfg.exec_path = "/bin/sh";
+        cfg.argv = {"sh", "-c", "exit 7"};
+        cfg.inherit_sync_fds = true;
+        cfg.deadline_ms = 1000;
+        const ProcessResult res = run_supervised_process(cfg);
+        EXPECT_TRUE(res.exited);
+        EXPECT_EQ(res.exit_code.value_or(-1), 7);
+        EXPECT_TRUE(res.sync_handshake_failed);
+        EXPECT_TRUE(res.supervision_infrastructure_failure);
+        EXPECT_EQ(res.error_code, "ERR_SYNC_UNEXPECTED_EOF");
+        EXPECT_TRUE(res.error_message.find("before pre-exec handshake") != std::string::npos);
+        EXPECT_TRUE(res.error_message.find("supervisor exit_code=7") != std::string::npos);
+    }
+
+    // 2. EOF after pre-exec before post-exit handshake
+    {
+        ProcessConfig cfg;
+        cfg.exec_path = "/bin/sh";
+        cfg.argv = {"sh", "-c", "printf '12345\\n' >&4; dd bs=1 count=1 <&5 >/dev/null 2>&1; exit 9"};
+        cfg.inherit_sync_fds = true;
+        cfg.deadline_ms = 1000;
+        cfg.sync_callbacks.on_pre_exec = [&](pid_t, std::string&, std::string&) { return true; };
+        const ProcessResult res = run_supervised_process(cfg);
+        EXPECT_TRUE(res.exited);
+        EXPECT_EQ(res.exit_code.value_or(-1), 9);
+        EXPECT_TRUE(res.execution_authorized);
+        EXPECT_TRUE(res.sync_handshake_failed);
+        EXPECT_TRUE(res.supervision_infrastructure_failure);
+        EXPECT_EQ(res.error_code, "ERR_SYNC_UNEXPECTED_EOF");
+        EXPECT_TRUE(res.error_message.find("before post-exit handshake") != std::string::npos);
+        EXPECT_TRUE(res.error_message.find("supervisor exit_code=9") != std::string::npos);
+    }
+
+    // 3. Descriptor remapping collision: exec_fd == 4 (collides with sync_ready_w=4 / sync_ack_r=5)
+    {
+        const int raw_fd = ::open("/bin/sh", O_RDONLY | O_CLOEXEC);
+        EXPECT_TRUE(raw_fd >= 0);
+        int target_fd = 4;
+        const bool had_4 = (::fcntl(target_fd, F_GETFD) >= 0);
+        int saved_4 = -1;
+        if (had_4) {
+            saved_4 = ::dup(target_fd);
+            EXPECT_TRUE(saved_4 >= 0);
+        }
+        EXPECT_EQ(::dup2(raw_fd, target_fd), target_fd);
+        ::close(raw_fd);
+
+        bool pre_ran = false;
+        bool post_ran = false;
+        ProcessConfig cfg;
+        cfg.exec_fd = target_fd;
+        cfg.argv = {"sh", "-c", "printf '12345\\n' >&4; dd bs=1 count=1 <&5 >/dev/null 2>&1; printf 'E\\n' >&4; dd bs=1 count=1 <&5 >/dev/null 2>&1; printf 'ok'"};
+        cfg.inherit_sync_fds = true;
+        cfg.deadline_ms = 2000;
+        cfg.sync_callbacks.on_pre_exec = [&](pid_t, std::string&, std::string&) { pre_ran = true; return true; };
+        cfg.sync_callbacks.on_post_exit_before_rmdir = [&](std::string&, std::string&) { post_ran = true; return true; };
+        const ProcessResult res = run_supervised_process(cfg);
+
+        if (had_4) {
+            ::dup2(saved_4, target_fd);
+            ::close(saved_4);
+        } else {
+            ::close(target_fd);
+        }
+
+        EXPECT_TRUE(pre_ran);
+        EXPECT_TRUE(post_ran);
+        EXPECT_TRUE(res.execution_authorized);
+        EXPECT_TRUE(!res.sync_handshake_failed);
+        EXPECT_TRUE(!res.supervision_infrastructure_failure);
+        EXPECT_EQ(res.stdout_bytes, "ok");
+    }
+    return true;
+}
+
 int main() {
     std::cout << "Running Phase 11.1.7C.3 Process Supervision Tests..." << std::endl;
     if (!test_basic_exit_and_signal()) return 1;
@@ -597,6 +676,7 @@ int main() {
     if (!test_pre_exec_cancel_race()) return 1;
     if (!test_pre_exec_deadline_race()) return 1;
     if (!test_cgroup_kill_failure_propagation()) return 1;
+    if (!test_sync_eof_stages_and_fd_collision()) return 1;
     std::cout << "All Phase 11.1.7C.3 Process Supervision Tests PASSED." << std::endl;
     return 0;
 }

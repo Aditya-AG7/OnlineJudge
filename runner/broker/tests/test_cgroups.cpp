@@ -917,6 +917,114 @@ bool test_diagnostic_cgroup_hierarchy_and_strictness() {
     return true;
 }
 
+static bool test_post_exit_bounded_emptiness_and_fail_closed() {
+    MockCgroupTree mock;
+    mock.seed_default_azure_hierarchy();
+    DelegatedCgroupConfig cfg;
+    cfg.post_exit_empty_timeout_ms = 25u;
+    cfg.kill_poll_interval_ms = 1u;
+
+    // 1. Immediate cgroup emptiness succeeds
+    {
+        CgroupManager mgr(cfg, mock.ops());
+        EXPECT_TRUE(mgr.initialize_hierarchy(true).ok);
+        PhaseResourceLimits lim;
+        std::string ec, em;
+        EXPECT_TRUE(resolve_effective_execution_limits("azure-small", "java", {}, lim, ec, em));
+        PhaseCgroupHandle h;
+        EXPECT_TRUE(mgr.prepare_phase_cgroup("job-00000000-0000-4000-8000-000000000101", RunPhaseKind::Execute, 0u, lim, h).ok);
+        const std::string phase_path = mgr.active_phase_path();
+        mock.simulate_nsjail_leaf(phase_path, 50101, lim);
+        EXPECT_TRUE(mgr.attach_nsjail_leaf(h, 50101).ok);
+        EXPECT_TRUE(mgr.mark_phase_execution_completed(h).ok);
+    }
+
+    // 2. Temporary populated=1 followed by populated=0 succeeds within bounded wait
+    {
+        mock.dirs.clear();
+        mock.seed_default_azure_hierarchy();
+        int phase_reads = 0;
+        bool simulate_transient = false;
+        CgroupOps base_ops = mock.ops();
+        CgroupOps transient_ops = base_ops;
+        transient_ops.read_file = [&](const std::string& path, std::string& out, int& err_no, std::string& err) -> bool {
+            if (!base_ops.read_file(path, out, err_no, err)) {
+                return false;
+            }
+            if (simulate_transient &&
+                path.find("job-00000000-0000-4000-8000-000000000102") != std::string::npos &&
+                path.find("/cgroup.events") != std::string::npos &&
+                path.find("/NSJAIL.") == std::string::npos) {
+                ++phase_reads;
+                if (phase_reads <= 2) {
+                    out = "populated 1\n";
+                } else {
+                    out = "populated 0\n";
+                }
+            }
+            return true;
+        };
+
+        CgroupManager mgr(cfg, transient_ops);
+        EXPECT_TRUE(mgr.initialize_hierarchy(true).ok);
+        PhaseResourceLimits lim;
+        std::string ec, em;
+        EXPECT_TRUE(resolve_effective_execution_limits("azure-small", "java", {}, lim, ec, em));
+        PhaseCgroupHandle h;
+        EXPECT_TRUE(mgr.prepare_phase_cgroup("job-00000000-0000-4000-8000-000000000102", RunPhaseKind::Execute, 0u, lim, h).ok);
+        const std::string phase_path = mgr.active_phase_path();
+        mock.simulate_nsjail_leaf(phase_path, 50102, lim);
+        EXPECT_TRUE(mgr.attach_nsjail_leaf(h, 50102).ok);
+        simulate_transient = true;
+        EXPECT_TRUE(mgr.mark_phase_execution_completed(h).ok);
+        EXPECT_TRUE(phase_reads >= 3);
+    }
+
+    // 3. Persistent populated=1 beyond deadline fails closed and blocks telemetry snapshot
+    {
+        mock.dirs.clear();
+        mock.seed_default_azure_hierarchy();
+        CgroupManager mgr(cfg, mock.ops());
+        EXPECT_TRUE(mgr.initialize_hierarchy(true).ok);
+        PhaseResourceLimits lim;
+        std::string ec, em;
+        EXPECT_TRUE(resolve_effective_execution_limits("azure-small", "java", {}, lim, ec, em));
+        PhaseCgroupHandle h;
+        EXPECT_TRUE(mgr.prepare_phase_cgroup("job-00000000-0000-4000-8000-000000000103", RunPhaseKind::Execute, 0u, lim, h).ok);
+        const std::string phase_path = mgr.active_phase_path();
+        mock.simulate_nsjail_leaf(phase_path, 50103, lim);
+        EXPECT_TRUE(mgr.attach_nsjail_leaf(h, 50103).ok);
+        mock.dirs[phase_path].files["cgroup.events"] = "populated 1\n";
+        const CgroupResult r = mgr.mark_phase_execution_completed(h);
+        EXPECT_TRUE(!r.ok);
+        EXPECT_EQ(r.error_code, "CGROUP_STILL_POPULATED");
+        LeafTelemetrySnapshot snap;
+        EXPECT_EQ(mgr.snapshot_nsjail_leaf_telemetry(h, snap, true).error_code, "ERR_PRE_COMPLETION_SNAPSHOT");
+    }
+
+    // 4. Failed cgroup inspection immediately fails with CGROUP_TELEMETRY_FAILED
+    {
+        mock.dirs.clear();
+        mock.seed_default_azure_hierarchy();
+        CgroupManager mgr(cfg, mock.ops());
+        EXPECT_TRUE(mgr.initialize_hierarchy(true).ok);
+        PhaseResourceLimits lim;
+        std::string ec, em;
+        EXPECT_TRUE(resolve_effective_execution_limits("azure-small", "java", {}, lim, ec, em));
+        PhaseCgroupHandle h;
+        EXPECT_TRUE(mgr.prepare_phase_cgroup("job-00000000-0000-4000-8000-000000000104", RunPhaseKind::Execute, 0u, lim, h).ok);
+        const std::string phase_path = mgr.active_phase_path();
+        mock.simulate_nsjail_leaf(phase_path, 50104, lim);
+        EXPECT_TRUE(mgr.attach_nsjail_leaf(h, 50104).ok);
+        mock.dirs[phase_path].files.erase("cgroup.events");
+        const CgroupResult r = mgr.mark_phase_execution_completed(h);
+        EXPECT_TRUE(!r.ok);
+        EXPECT_EQ(r.error_code, "CGROUP_TELEMETRY_FAILED");
+    }
+
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -935,6 +1043,7 @@ int main() {
     run_one("test_phase_sandbox_pids_leaf_and_oom_attribution_matrix", test_phase_sandbox_pids_leaf_and_oom_attribution_matrix);
     run_one("test_durable_state_coordinator_integration", test_durable_state_coordinator_integration);
     run_one("test_diagnostic_cgroup_hierarchy_and_strictness", test_diagnostic_cgroup_hierarchy_and_strictness);
+    run_one("test_post_exit_bounded_emptiness_and_fail_closed", test_post_exit_bounded_emptiness_and_fail_closed);
 
     std::cout << "SUMMARY: " << (g_tests_run - g_tests_failed) << "/" << g_tests_run << " passed\n";
     return g_tests_failed == 0 ? 0 : 1;

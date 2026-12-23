@@ -331,6 +331,7 @@ static bool test_nsjail_args_all_five_languages() {
             EXPECT_TRUE(cargs.ok);
             EXPECT_TRUE(contains_flag(cargs.argv, "--really_quiet"));
             EXPECT_TRUE(contains_flag(cargs.argv, "--disable_proc"));
+            EXPECT_TRUE(contains_flag(cargs.argv, "--iface_no_lo"));
             EXPECT_TRUE(contains_pair(cargs.argv, "--user", "65534:65534:1"));
             EXPECT_TRUE(contains_pair(cargs.argv, "--group", "65534:65534:1"));
             EXPECT_TRUE(contains_pair(cargs.argv, "--chroot", rel.canonical_path + "/rootfs/" + lang));
@@ -353,6 +354,7 @@ static bool test_nsjail_args_all_five_languages() {
         EXPECT_TRUE(resolve_effective_execution_limits("azure-small", lang, {}, elim, ec, em));
         const NsjailArgsResult eargs = build_nsjail_args(rel, wcfg, ws, cg_path, *spec, elim, RunPhaseKind::Execute, true);
         EXPECT_TRUE(eargs.ok);
+        EXPECT_TRUE(contains_flag(eargs.argv, "--iface_no_lo"));
         EXPECT_TRUE(contains_pair(eargs.argv, "--chroot", rel.canonical_path + "/rootfs/" + lang));
         EXPECT_TRUE(contains_pair(eargs.argv, "--cgroupv2_mount", cg_path));
         EXPECT_TRUE(contains_pair(eargs.argv, "--seccomp_string", rel.seccomp_policies.at(lang)));
@@ -690,6 +692,97 @@ static bool test_cgroup_kill_failure_forces_internal_error() {
     return true;
 }
 
+static bool test_diagnostic_nsjail_logging_capture() {
+    TempDir tmp("oj_sbx_diaglog");
+    const PinnedRelease rel = make_synthetic_pinned_release(tmp.path);
+    const std::string jobs_root = tmp.path + "/jobs";
+    ::mkdir(jobs_root.c_str(), 0711);
+    const std::string state_root = tmp.path + "/state";
+    const StateConfig scfg = make_state_config(state_root);
+    EXPECT_TRUE(initialize_state_root(scfg).ok);
+    BrokerStateStore store(scfg);
+    EXPECT_TRUE(store.startup([](std::string&) { return true; }).ok);
+
+    LifecycleMachine lm;
+    BrokerAdmissionCoordinator coord(lm, store);
+    MockCgTree cg;
+    cg.seed();
+    CgroupManager mgr(DelegatedCgroupConfig{}, cg.ops());
+    EXPECT_TRUE(mgr.initialize_hierarchy(true).ok);
+
+    bool saw_quiet = false;
+    bool saw_really_quiet = false;
+    bool saw_log = false;
+    bool saw_meta_mount = false;
+    ProcessLauncherFn diag_launcher = [&](const ProcessConfig& cfg) -> ProcessResult {
+        saw_quiet = contains_flag(cfg.argv, "--quiet");
+        saw_really_quiet = contains_flag(cfg.argv, "--really_quiet");
+        saw_log = contains_flag(cfg.argv, "--log");
+        for (const auto& a : cfg.argv) {
+            if (a.find("/meta:") != std::string::npos) {
+                saw_meta_mount = true;
+            }
+        }
+        for (size_t i = 0; i + 1 < cfg.argv.size(); ++i) {
+            if (cfg.argv[i] == "--log") {
+                const int lfd = ::open(cfg.argv[i + 1].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (lfd >= 0) {
+                    static constexpr char kMsg[] = "[E][2026-12-24T00:00:00+0000] mount(): mock mount failure\n";
+                    const ssize_t wr = ::write(lfd, kMsg, sizeof(kMsg) - 1);
+                    (void)wr;
+                    ::close(lfd);
+                }
+                break;
+            }
+        }
+        ProcessResult r;
+        r.started = true;
+        r.terminated_and_reaped = true;
+        r.exited = true;
+        r.exit_code = 1;
+        r.sync_handshake_failed = true;
+        r.supervision_infrastructure_failure = true;
+        r.error_code = "ERR_SYNC_UNEXPECTED_EOF";
+        r.error_message = "Broker sync pipe reached EOF before pre-exec handshake (supervisor exit_code=1)";
+        return r;
+    };
+
+    const WorkspaceConfig wcfg = make_ws_config(jobs_root);
+    SandboxOptions sbx_opts;
+    sbx_opts.diagnostic_nsjail_logging = true;
+    SandboxRunner runner(rel, wcfg, coord, mgr, sbx_opts, diag_launcher);
+    JobWorkspaceRecord ws;
+    bool req_comp = false;
+    const auto adm = runner.admit_job("c", {}, "int main(){return 0;}", ws, req_comp);
+    EXPECT_TRUE(adm.ok);
+
+    // Production build_nsjail_args default remains --really_quiet without --log
+    const auto prof = parse_resource_profile("azure-small");
+    EXPECT_TRUE(prof.has_value());
+    const auto spec = language_spec_for_profile(*prof, "c");
+    EXPECT_TRUE(spec.has_value());
+    PhaseResourceLimits clim;
+    std::string lec, lem;
+    EXPECT_TRUE(resolve_compile_limits("azure-small", "c", clim, lec, lem));
+    const NsjailArgsResult prod_args = build_nsjail_args(
+        rel, wcfg, ws, "/sys/fs/cgroup/oj-jobs/p1", *spec, clim, RunPhaseKind::Compile, true, false);
+    EXPECT_TRUE(prod_args.ok);
+    EXPECT_TRUE(contains_flag(prod_args.argv, "--really_quiet"));
+    EXPECT_TRUE(!contains_flag(prod_args.argv, "--log"));
+
+    const auto ex = runner.run_phase(adm.job_id, ws, RunPhaseKind::Compile, std::nullopt, "", 65536);
+    EXPECT_TRUE(saw_quiet);
+    EXPECT_TRUE(!saw_really_quiet);
+    EXPECT_TRUE(saw_log);
+    EXPECT_TRUE(!saw_meta_mount);
+    EXPECT_TRUE(!ex.ok);
+    EXPECT_TRUE(ex.fatal_infrastructure_failure);
+    EXPECT_TRUE(ex.stdout_bytes.empty());
+    EXPECT_TRUE(ex.stderr_bytes.empty());
+    EXPECT_TRUE(ex.error_message.find("nsjail_log: [E][2026-12-24T00:00:00+0000] mount(): mock mount failure") != std::string::npos);
+    return true;
+}
+
 int main() {
     std::cout << "Running Phase 11.1.7C.3 Sandbox Integration Tests..." << std::endl;
     if (!test_nsjail_args_all_five_languages()) return 1;
@@ -697,6 +790,7 @@ int main() {
     if (!test_sync_handshake_required_fail_closed()) return 1;
     if (!test_failed_reap_preserves_dirty_state_and_marker()) return 1;
     if (!test_cgroup_kill_failure_forces_internal_error()) return 1;
+    if (!test_diagnostic_nsjail_logging_capture()) return 1;
     std::cout << "All Phase 11.1.7C.3 Sandbox Integration Tests PASSED." << std::endl;
     return 0;
 }
