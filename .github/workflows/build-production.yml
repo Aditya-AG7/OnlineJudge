@@ -1342,6 +1342,7 @@ jobs:
             echo "Tag: \`${IMAGE_TAG}\`"
             echo ""
             echo '```text'
+            echo "SOURCE_REVISION=${{ github.sha }}"
             echo "BACKEND_IMAGE=${BACKEND_DIGEST_REF}"
             echo "RUNNER_IMAGE=${RUNNER_DIGEST_REF}"
             echo '```'
@@ -1355,3 +1356,53 @@ jobs:
             echo "- Verify package visibility in GitHub Packages and keep packages private unless public access is explicitly intended."
             echo "- Azure VM runtime verification per \`deploy/README.md\` remains mandatory before public deployment."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate publication metadata artifact
+        shell: bash
+        env:
+          SOURCE_REVISION: ${{ github.sha }}
+          BACKEND_IMAGE: ${{ steps.push.outputs.backend_digest_ref }}
+          RUNNER_IMAGE: ${{ steps.push.outputs.runner_digest_ref }}
+          PUBLICATION_TAG: ${{ steps.push.outputs.image_tag }}
+          BACKEND_BUILD_RESULT: ${{ needs.build-and-verify-backend.result }}
+          RUNNER_BUILD_RESULT: ${{ needs.build-and-verify-runner.result }}
+          CI_RUNTIME_VERIFIED: ${{ needs.runner-linux-runtime.outputs.runtime_verified }}
+          CI_FAILURE_CLASSIFICATION: ${{ needs.runner-linux-runtime.outputs.failure_classification }}
+          PUBLICATION_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+
+          ci_runtime_verified = os.environ["CI_RUNTIME_VERIFIED"] == "true"
+          failure_classification = os.environ.get("CI_FAILURE_CLASSIFICATION", "").strip() or None
+          image_build_verified = (
+              os.environ["BACKEND_BUILD_RESULT"] == "success"
+              and os.environ["RUNNER_BUILD_RESULT"] == "success"
+          )
+
+          metadata = {
+              "source_revision": os.environ["SOURCE_REVISION"],
+              "backend_image": os.environ["BACKEND_IMAGE"],
+              "runner_image": os.environ["RUNNER_IMAGE"],
+              "publication_tag": os.environ["PUBLICATION_TAG"],
+              "image_build_verified": image_build_verified,
+              "ci_runtime_verified": ci_runtime_verified,
+              "ci_runtime_failure_classification": failure_classification,
+              "architecture": "linux/amd64",
+              "github_run_id": os.environ["PUBLICATION_RUN_ID"],
+          }
+
+          with open("/tmp/publication-metadata.json", "w", encoding="utf-8") as fh:
+              json.dump(metadata, fh, indent=2)
+              fh.write("\n")
+          PY
+
+      - name: Upload publication metadata artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: publication-metadata
+          path: /tmp/publication-metadata.json
+          retention-days: 30
+          if-no-files-found: error

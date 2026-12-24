@@ -1,0 +1,8 @@
+[Unit]
+Description=OnlineJudge Coordinated Production Stack
+Documentation=file:///opt/onlinejudge/deploy/README.md
+Requires=onlinejudge-preflight.service onlinejudge-broker.service onlinejudge-runner.service onlinejudge-backend.service onlinejudge-caddy.service
+After=onlinejudge-preflight.service onlinejudge-broker.service onlinejudge-runner.service onlinejudge-backend.service onlinejudge-caddy.service
+
+[Install]
+WantedBy=multi-user.target

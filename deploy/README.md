@@ -775,3 +775,92 @@ sudo bash /opt/onlinejudge/deploy/scripts/run-host-native-compat.sh
   - Confirmed on Azure (`7.0.0-1020-azure` / `systemd 255.4-1ubuntu8.19`) that `RestrictSUIDSGID=yes` causes `openat2` to fail with `ENOSYS`. `RestrictSUIDSGID=no` is set **only** on `onlinejudge-broker.service` and the diagnostic broker transient unit (`NoNewPrivileges=yes` and capability bounds remain enforced); `onlinejudge-runner.service` and legacy diagnostics retain `RestrictSUIDSGID=yes`.
 - **Verification vs. Runtime Security Approval**:
   - Passing offline `--verify-release` and CI image-extraction checks establishes immutable release packaging and containment integrity only; it does **not** by itself constitute live runtime sandbox security approval on the target Azure host.
+
+---
+
+## Phase 12.2 — Coordinated Production Startup & Shutdown (`onlinejudge-stack.target`)
+
+Production lifecycle is coordinated declaratively via `onlinejudge-stack.target` without nested `systemctl` calls or independent container auto-restarts (`restart: "no"` on both `backend` and `caddy`).
+
+### Systemd Units & Drop-Ins
+- **`onlinejudge-stack.target`** (`WantedBy=multi-user.target`): Only unit enabled for boot. Pulls in and orders all stack services.
+- **`onlinejudge-preflight.service`** (`After=docker.service network-online.target`): Validates `/opt/onlinejudge/current` via `oj-broker --verify-release`, verifies `CLEAN` broker state via `oj-broker --verify-clean-state`, rejects leftover workspaces/diagnostic units/cgroups/processes, and waits (bounded) for Docker + `onlinejudge-runner-net` (`172.30.241.1`).
+- **`onlinejudge-broker.service.d/10-onlinejudge-stack.conf`** & **`onlinejudge-runner.service.d/10-onlinejudge-stack.conf`**: Add `onlinejudge-preflight.service` ordering, `PartOf=onlinejudge-stack.target`, and `BindsTo=onlinejudge-broker.service` on the runner without modifying base unit files or `install-runner.sh` hashes.
+- **`onlinejudge-backend.service`** (`Type=notify`, `BindsTo=onlinejudge-runner.service`, `Restart=no`): `ExecStartPre` verifies `onlinejudge-backend-1` (`restart=no`, configured `BACKEND_IMAGE`) and gates on `GET http://172.30.241.1:8080/api/v1/status` (`jobs_started === 0`, `startup_cleanup_verified === true`, `active_jobs === 0`, `cleanup_pending === false`, `cleanup_failed === false`, `accepting_jobs === true`, `broker_connected === true`, `broker_ready === true`, `broker_state === "IDLE"`). `ExecStart` starts `onlinejudge-backend-1`, waits for container healthcheck + `GET http://127.0.0.1:5000/health` (`status === "ok"`, `database === "connected"`), notifies `READY=1`, and tracks `docker wait`.
+- **`onlinejudge-caddy.service`** (`Type=notify`, `BindsTo=onlinejudge-backend.service`, `Restart=no`): Starts `onlinejudge-caddy-1` only after backend is healthy, waits for Caddy healthcheck, notifies `READY=1`, and tracks `docker wait`.
+
+### Installation, Migration & Daily Operation
+1. **Validate & install (non-disruptive)**:
+   ```bash
+   sudo /opt/onlinejudge/deploy/scripts/install-stack.sh --validate-only
+   sudo /opt/onlinejudge/deploy/scripts/install-stack.sh
+   ```
+2. **One-time controlled maintenance migration from manual deployment**:
+   ```bash
+   # Stop running containers and native services in reverse order
+   sudo docker stop -t 15 onlinejudge-caddy-1
+   sudo docker stop -t 20 onlinejudge-backend-1
+   sudo systemctl stop onlinejudge-runner.service onlinejudge-broker.service
+
+   # Update existing Caddy container restart policy without recreating it (preserves TLS volumes)
+   sudo docker update --restart=no onlinejudge-caddy-1
+
+   # Ensure only onlinejudge-stack.target is enabled for boot
+   sudo systemctl disable onlinejudge-broker.service onlinejudge-runner.service 2>/dev/null || true
+   sudo systemctl enable onlinejudge-stack.target
+
+   # Start coordinated stack
+   sudo systemctl start onlinejudge-stack.target
+   ```
+3. **Manual stack control**:
+   ```bash
+   sudo systemctl start onlinejudge-stack.target
+   sudo systemctl stop onlinejudge-stack.target
+   sudo systemctl status onlinejudge-stack.target
+   ```
+
+### Failure & Recovery Guarantees
+- **Clean reboot**: `onlinejudge-stack.target` verifies `CLEAN` state and starts services in strict order (`preflight -> broker -> runner -> backend -> caddy`).
+- **Abrupt power loss / crash**: If broker state is `OPEN` or `cleanup-failure.json` / leftover workspaces / cgroups exist, `onlinejudge-preflight.service` fails closed and preserves evidence until manual operator inspection. Automatic crash recovery is **not** performed.
+- **Runtime failure**: `BindsTo=` + `Restart=no` stops downstream services (`caddy -> backend`) if `broker` or `runner` exits, preventing `backend` from restarting against a used or uncertain runner (`RUNNER_INTERVENTION_REQUIRED`).
+
+---
+
+## Phase 12.3 — Transactional Deployment Automation & Rollback (`deploy-release.sh`)
+
+[`deploy/scripts/deploy-release.sh`](scripts/deploy-release.sh) orchestrates candidate verification, full protected backup, persistent public activation guarding, coordinated downtime, native release installation, loopback-preserving backend updates, private staging, evidence-gated public activation, and rollback.
+
+### Supported Operations
+- `--operation verify-private`: Validates exact `ghcr.io/aditya-ag7/onlinejudge-backend` and `ghcr.io/aditya-ag7/onlinejudge-runner` SHA-256 digests, verifies disk space before and after pulls, backs up release/env/Compose/scripts/systemd/tmpfiles with SHA-256 checksums, installs the persistent Caddy guard drop-in (`10-public-activation-guard.conf`) and `/opt/onlinejudge/deployments/public-activation.blocked`, disables `onlinejudge-stack.target`, stops the stack, verifies broker `CLEAN` state, installs via `install-runner.sh` + `install-stack.sh --skip-deploy-script`, recreates `onlinejudge-backend-1` with both `docker-compose.prod.yml` and `deploy/docker-compose.verify.yml` (`127.0.0.1:5000`), starts `onlinejudge-backend.service` privately with Caddy stopped, and records `pending-candidate.json` (`staged: true`, `health_verified: true`, `public_approved: false`).
+- `--operation activate-public --approve-public --evidence-file <path>`: Requires explicit `--approve-public` and a root-owned candidate verification evidence JSON referencing matching revision/digests and passed native runtime compatibility, native security, and authenticated backend execution checks. Cleanly stops the private stack, verifies `CLEAN` state, clears `public-activation.blocked`, starts `onlinejudge-stack.target`, verifies health, and restores stack enablement.
+- `--operation rollback`: Stops all stack services, verifies `CLEAN` state and empty workspaces/cgroups/processes, verifies backup checksums and that `previous` matches the captured baseline, restores backed-up env/Compose/scripts/systemd/tmpfiles before invoking `install-runner.sh --rollback --skip-unit-install` (so old native unit hashes match), recreates backend from the restored configuration even if the digest is unchanged, and restarts `onlinejudge-stack.target` (or aborts with `OPERATOR INTERVENTION REQUIRED` keeping the public guard active if state is dirty or uncertain).
+
+
+### Operational notes
+- Install management updates only while no deployment transaction is pending. The standalone installer holds the release-deployment lock for the duration of its work.
+- `--validate-only` checks arguments and trusted staged templates; it does not pull images, perform live security verification, or exercise a real rollout.
+- The operator's evidence JSON is an explicit attestation referencing actual verification results, not a substitute for those tests. The script preserves a copy with the transaction before public activation.
+- For a manual rollback, the public activation guard and boot disablement are applied before stopping services. An uncertain rollback must remain blocked until an operator resolves it.
+- The fixture suite simulates systemd, Docker, native installation, and health checks. A fixture pass does not establish successful rollback on the actual Azure VM.
+
+---
+
+## Phase 12.4 — Formal Release Records, CI Metadata & Tag Strategy
+
+### Identifying the Approved Deployed Application
+- Authoritative versioned release records live under `deploy/releases/` (for `v1.0.0`, see [`deploy/releases/v1.0.0.json`](releases/v1.0.0.json)).
+- On the Azure host, the currently active native release is pinned at `/opt/onlinejudge/current/RELEASE_METADATA`, and the active container digests are configured in `/opt/onlinejudge/env/compose.prod.env`.
+
+### Reading CI Publication Metadata
+- Every successful `publish` job in [`.github/workflows/build-production.yml`](../.github/workflows/build-production.yml) uploads a `publication-metadata` workflow artifact (`publication-metadata.json`) containing `source_revision`, `backend_image`, `runner_image`, `publication_tag`, `image_build_verified`, `ci_runtime_verified`, `ci_runtime_failure_classification`, `architecture`, and `github_run_id`.
+- Fields are populated directly from actual job outputs — CI never hardcodes runtime verification success or treats an OCI version label or commit SHA as proof of security approval.
+
+### Verification Distinctions (Build vs. CI Runtime vs. Azure Approval)
+1. **Image Build Verification (`ci_image_build_verified`)**: Confirms regression tests, `linux/amd64` Docker builds, and image content/entrypoint/toolchain checks passed in CI.
+2. **CI Runtime Verification (`ci_runtime_verified`)**: Containerized sandbox probe in GitHub Actions. When hosted runners fail at `Remounting private cgroup filesystem`, CI records `ci_runtime_verified: false` and `ci_runtime_failure_classification: "environment_restriction"`.
+3. **Azure Host-Native Verification & Public Approval**: Mandatory on the target Azure host via `deploy-release.sh --operation verify-private`, followed by verified runtime compatibility, security, and backend execution evidence before `deploy-release.sh --operation activate-public --approve-public`.
+
+### Candidate Promotion & Git Tag Strategy
+- Future candidates move strictly through:
+  `CI build & publication metadata` -> `deploy-release.sh --operation verify-private` -> `Azure host-native verification & evidence record` -> `deploy-release.sh --operation activate-public --approve-public` (or `--operation rollback` on failure).
+- **Release Tag Strategy**: The `v1.0.0` Git tag points strictly to the verified application image commit (`3356877ada40adf4ffda4acdf4f7446629a9a816`). Subsequent deployment-management updates (Phase 12.1–12.4) are repository operational changes on `release/v1.0` and do not alter the `v1.0.0` application image revision.

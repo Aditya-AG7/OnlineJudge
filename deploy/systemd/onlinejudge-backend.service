@@ -1,0 +1,21 @@
+[Unit]
+Description=OnlineJudge Backend Container
+Documentation=file:///opt/onlinejudge/deploy/README.md
+Requires=docker.service onlinejudge-runner.service onlinejudge-preflight.service
+After=docker.service onlinejudge-runner.service onlinejudge-preflight.service
+BindsTo=onlinejudge-runner.service
+PartOf=onlinejudge-stack.target
+
+[Service]
+Type=notify
+NotifyAccess=all
+RuntimeDirectory=onlinejudge-backend
+RuntimeDirectoryMode=0700
+ExecStartPre=/opt/onlinejudge/deploy/scripts/oj-stack-ctl.sh backend-prestart
+ExecStart=/opt/onlinejudge/deploy/scripts/oj-stack-ctl.sh backend-run
+ExecStop=/opt/onlinejudge/deploy/scripts/oj-stack-ctl.sh backend-stop
+ExecStopPost=/opt/onlinejudge/deploy/scripts/oj-stack-ctl.sh backend-cleanup
+TimeoutStartSec=120
+TimeoutStopSec=35
+KillMode=mixed
+Restart=no

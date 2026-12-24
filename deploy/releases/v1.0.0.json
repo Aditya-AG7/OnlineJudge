@@ -1,0 +1,26 @@
+{
+  "release_version": "v1.0.0",
+  "source_revision": "3356877ada40adf4ffda4acdf4f7446629a9a816",
+  "backend_image": "ghcr.io/aditya-ag7/onlinejudge-backend@sha256:301cf902cff279912b85dce2dcf2ec3de0072beb0167a6a2abac3d42caef9bd8",
+  "runner_image": "ghcr.io/aditya-ag7/onlinejudge-runner@sha256:7d5eb95a46b2a2a33133d526305d4d1493406d7a4fbc264c69490524c72bcd7c",
+  "architecture": "linux/amd64",
+  "ci_image_build_verified": true,
+  "ci_runtime_verified": false,
+  "ci_runtime_failure_classification": "environment_restriction",
+  "azure_runtime_compatibility_verified": true,
+  "azure_combined_security_verified": true,
+  "azure_private_integration_verified": true,
+  "azure_resource_benchmark_verified": true,
+  "public_deployment_verified": true,
+  "approval_date": "2026-12-24",
+  "evidence": {
+    "isolated_runtime_compatibility": "11/11 passed (all 5 languages + cancellation + recovery)",
+    "installed_security_suite": "13/14 passed, 1 inconclusive through public IPC (pids-exhaustion)",
+    "cgroup_pid_observer": "Separate read-only cgroup observer confirmed PID enforcement with pids.max=30, pids.peak=30, and local pids.events max=4",
+    "combined_security_assessment": "passed",
+    "private_integration_e2e": "18/18 passed",
+    "sequential_executions": "20 sequential executions passed",
+    "large_payload_submission": "20-case large-payload submission accepted",
+    "public_verification": "Public HTTPS health and browser code execution verified"
+  }
+}

@@ -7,7 +7,7 @@ x-logging: &default-logging
 services:
   caddy:
     image: caddy:2.9.1-alpine
-    restart: unless-stopped
+    restart: "no"
     ports:
       - "80:80"
       - "443:443"

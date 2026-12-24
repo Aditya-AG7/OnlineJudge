@@ -1,0 +1,21 @@
+[Unit]
+Description=OnlineJudge Caddy Reverse Proxy Container
+Documentation=file:///opt/onlinejudge/deploy/README.md
+Requires=docker.service onlinejudge-backend.service
+After=docker.service onlinejudge-backend.service
+BindsTo=onlinejudge-backend.service
+PartOf=onlinejudge-stack.target
+
+[Service]
+Type=notify
+NotifyAccess=all
+RuntimeDirectory=onlinejudge-caddy
+RuntimeDirectoryMode=0700
+ExecStartPre=/opt/onlinejudge/deploy/scripts/oj-stack-ctl.sh caddy-prestart
+ExecStart=/opt/onlinejudge/deploy/scripts/oj-stack-ctl.sh caddy-run
+ExecStop=/opt/onlinejudge/deploy/scripts/oj-stack-ctl.sh caddy-stop
+ExecStopPost=/opt/onlinejudge/deploy/scripts/oj-stack-ctl.sh caddy-cleanup
+TimeoutStartSec=90
+TimeoutStopSec=30
+KillMode=mixed
+Restart=no

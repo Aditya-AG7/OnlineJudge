@@ -1,0 +1,13 @@
+[Unit]
+Description=OnlineJudge Production Execution Preflight
+Documentation=file:///opt/onlinejudge/deploy/README.md
+Requires=docker.service
+Wants=network-online.target
+After=local-fs.target systemd-tmpfiles-setup.service network-online.target docker.service
+PartOf=onlinejudge-stack.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/onlinejudge/deploy/scripts/oj-stack-ctl.sh preflight
+TimeoutStartSec=90
