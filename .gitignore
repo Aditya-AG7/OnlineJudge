@@ -3,6 +3,10 @@
 !.env.example
 deploy/*.prod.env
 !deploy/*.prod.env.example
+.vercel/
+VERCEL_OIDC_TOKEN
+*.zip
+*.tar.gz
 node_modules/
 dist/
 coverage/

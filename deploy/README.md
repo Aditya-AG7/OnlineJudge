@@ -1,16 +1,18 @@
 # Production Deployment & Operations Guide (`v1.0`)
 
-This guide prepares the **Online Judge** stack (`caddy` container + `backend` container + host-native `onlinejudge-runner.service`) for deployment on the provisioned Azure VM (`online-judge-server`, Ubuntu 24.04 LTS x86_64, ~836 MiB usable RAM, 2 GiB swap, host swappiness 10) alongside Vercel Hobby (frontend), MongoDB Atlas, and Google Gemini API.
+This guide documents the **Online Judge** production stack (`caddy` container + `backend` container + host-native `onlinejudge-runner.service` + host-native `onlinejudge-broker.service`, coordinated via `onlinejudge-stack.target`) on the provisioned Azure VM (`online-judge-server`, Ubuntu 24.04 LTS x86_64, ~836 MiB usable RAM, 2 GiB swap, host swappiness 10) alongside Vercel (frontend), MongoDB Atlas, and Google Gemini API.
 
-> [!WARNING]
-> **Azure Small-VM Resource Profile Notice — Live Verification & Security Gate Required Before Public Deployment**
-> - Phase 11.1.4D.14.10 enforces coordinated `azure-small` limits across `backend` (`224m` RAM/swap, `0.75` CPUs, `pids_limit: 64`), `onlinejudge-runner.service` (`MemoryHigh=384M`, `MemoryMax=448M`, `MemorySwapMax=0`, `CPUQuota=125%`, `TasksMax=128`), aggregate `oj-jobs` (`320 MiB`, `swap=0`, `pids=64`), and per-sandbox nsjail cgroups (`128–288 MiB`, `RUNNER_MAX_CONCURRENT_JOBS=1`).
-> - **164 MiB is nominal host headroom, not reserved RAM.** The 320 MiB aggregate job limit is contained within the 448 MiB runner service limit, CPU quotas do not reserve CPU time for the OS, and the current benchmark baseline excludes Caddy.
-> - **Resource budgeting is not equivalent to sandbox security approval.** Public deployment remains blocked until all mandatory Phase 11.1 security, benchmarking, and host-native verification blockers (listed in Section 8) are resolved.
+> [!NOTE]
+> **Document Structure (Current Lifecycle vs. Historical Migration)**
+> - **Current Production Operations:** See **Phase 11.1.7D.2** (separated broker architecture), **Phase 12.2** (`onlinejudge-stack.target` coordinated startup/shutdown), **Phase 12.3** (`deploy-release.sh` transactional deployment/rollback), and **Phase 12.4** (formal release records & CI metadata).
+> - **Historical Setup & Pre-12.2 References:** Sections 1, 4, 5, 6, and 8 below retain the original Phase 11.1 provisioning, security benchmarking, and pre-broker/pre-target migration procedures for audit traceability. Where those earlier sections mention `caddy` `unless-stopped` or direct single-service `onlinejudge-runner.service` startup, the **Phase 12.2 / 12.3** lifecycle supersedes them.
 
 ---
 
 ## 1. Architecture, Proxy Trust & Runner Privileges
+
+> [!NOTE]
+> The diagram and privilege summary below reflect the pre-broker Phase 11.1 layout. Production now uses the separated broker architecture (**Phase 11.1.7D.2**: `onlinejudge-runner.service` runs unprivileged with zero capabilities and communicates over `/run/onlinejudge-broker/broker.sock` to `onlinejudge-broker.service`) coordinated by `onlinejudge-stack.target` (**Phase 12.2**).
 
 ```text
 Frontend (Vercel Hobby)
@@ -79,15 +81,16 @@ Production environment files live strictly in `/opt/onlinejudge/env/` (`0700 roo
 
 ---
 
-## 4. Restart Policies, Bounded Shutdown & Coordinated Operator Recovery
+## 4. Restart Policies, Bounded Shutdown & Coordinated Operator Recovery *(Pre-12.2 Baseline; Superseded by Phase 12.2)*
 
-- **Restart policies**: `caddy` uses `restart: unless-stopped`; `backend` (`docker-compose.prod.yml`) uses `restart: "no"`; `onlinejudge-runner.service` uses `Restart=no`.
-- **Bounded runner shutdown**: `runner/server.js` enforces bounded graceful shutdown (`RUNNER_SHUTDOWN_GRACE_MS=15000` < systemd `TimeoutStopSec=25s`), rejects new requests with `503` during drain, waits briefly for active jobs, forcefully cleans up if bounded wait expires, and persists unresolved cleanup failures to `/opt/onlinejudge/state/cleanup-failure.json`.
-- **Coordinated lifecycle**: Never restart `backend` alone to recover `RUNNER_INTERVENTION_REQUIRED`, and never bypass `/opt/onlinejudge/state/cleanup-failure.json`. Always stop `backend`, stop `onlinejudge-runner.service`, verify zero orphaned processes/cgroups/workspaces (see the 8-step recovery procedure in Section 7), then start `onlinejudge-runner.service` before `backend`.
+- **Current Phase 12.2 restart policies**: Both `caddy` and `backend` in `docker-compose.prod.yml` use `restart: "no"`, `onlinejudge-runner.service` and `onlinejudge-broker.service` use `Restart=no`, and `onlinejudge-stack.target` is the sole unit enabled for boot. *(Historically, `caddy` used `restart: unless-stopped` prior to Phase 12.2.)*
+- **Bounded runner shutdown**: `runner/server.js` enforces bounded graceful shutdown (`RUNNER_SHUTDOWN_GRACE_MS=15000` < systemd `TimeoutStopSec=30s`), rejects new requests with `503` during drain, and delegates active job termination/cleanup to `oj-broker` (`session.json` / `cleanup-failure.json`).
+- **Why independent backend restarts are unsafe**: On boot, `backend` (`executionAdmission.js`) calls `verifyStartupRunnerState()` and requires `jobs_started === 0`, `active_jobs === 0`, `cleanup_pending === false`, and `cleanup_failed === false`. Restarting `backend` independently against a previously used runner (`jobs_started > 0`) or uncertain runner latches `RUNNER_INTERVENTION_REQUIRED` and refuses execution until a coordinated clean stack restart (`systemctl restart onlinejudge-stack.target` after clean-state verification).
+- **Fail-closed dirty broker state**: Never delete `/opt/onlinejudge/state/cleanup-failure.json`, `/opt/onlinejudge/state/session.json` (`OPEN`), or leftover job directories/cgroups to force startup. `onlinejudge-preflight.service` (`oj-broker --verify-clean-state`) fails closed until an operator inspects and resolves the underlying cause.
 
 ---
 
-## 5. Phase 11.1 Private Azure Verification (No Public Ports)
+## 5. Historical Private Azure Verification (Phase 11.1 Reference)
 
 Use [`deploy/docker-compose.verify.yml`](../deploy/docker-compose.verify.yml) **only** for private Phase 11.1 verification (never in public deployment). Caddy does **not** start during initial private verification.
 
@@ -812,12 +815,15 @@ Production lifecycle is coordinated declaratively via `onlinejudge-stack.target`
    # Start coordinated stack
    sudo systemctl start onlinejudge-stack.target
    ```
-3. **Manual stack control**:
+3. **Manual stack control (routine production operations)**:
    ```bash
+   sudo systemctl status onlinejudge-stack.target
    sudo systemctl start onlinejudge-stack.target
    sudo systemctl stop onlinejudge-stack.target
-   sudo systemctl status onlinejudge-stack.target
+   sudo systemctl restart onlinejudge-stack.target
    ```
+   > [!IMPORTANT]
+   > Always operate the stack via `onlinejudge-stack.target` (never restart `onlinejudge-backend-1` or `onlinejudge-backend.service` independently against a previously used runner, as `jobs_started > 0` triggers `RUNNER_INTERVENTION_REQUIRED`). If `onlinejudge-preflight.service` fails due to dirty broker state (`session.json` not `CLEAN`, `cleanup-failure.json`, or residual workspaces/cgroups), inspect and preserve evidence rather than clearing state automatically.
 
 ### Failure & Recovery Guarantees
 - **Clean reboot**: `onlinejudge-stack.target` verifies `CLEAN` state and starts services in strict order (`preflight -> broker -> runner -> backend -> caddy`).

@@ -126,7 +126,7 @@ test('build-production.yml emits publication-metadata JSON artifact from workflo
   assert.match(wf, /"image_build_verified":\s*image_build_verified/);
   assert.match(wf, /"ci_runtime_verified":\s*ci_runtime_verified/);
   assert.match(wf, /"ci_runtime_failure_classification":\s*failure_classification/);
-  assert.match(wf, /"github_run_id":\s*os\.environ\["GITHUB_RUN_ID"\]/);
+  assert.match(wf, /"github_run_id":\s*os\.environ\["PUBLICATION_RUN_ID"\]/);
   assert.match(wf, /uses:\s*actions\/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02/);
   assert.match(wf, /name:\s*publication-metadata/);
 });

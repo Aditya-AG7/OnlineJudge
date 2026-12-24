@@ -23,6 +23,9 @@ dist-ssr
 *.sln
 *.sw?
 
-# Environment variables
+# Environment variables & Vercel
 .env
-
+.env*
+!.env.example
+.vercel/
+VERCEL_OIDC_TOKEN
